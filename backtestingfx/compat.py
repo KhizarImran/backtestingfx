@@ -9,7 +9,7 @@ import pandas as pd
 
 from backtestingfx.backtest import Backtest as _FxBacktest
 from backtestingfx.backtest import Strategy as _FxStrategy
-from backtestingfx.backtest import _Adapter, _StrategyColumn
+from backtestingfx.backtest import _Adapter, _ReferenceDataView, _StrategyColumn
 
 
 __all__ = ("Backtest", "Strategy", "Order", "Position", "Trade")
@@ -178,7 +178,16 @@ class _Indicator(_StrategyColumn):
         self.scatter = getattr(source, "scatter", False)
 
 
+class _CompatDataView(_ReferenceDataView):
+    __slots__ = ()
+
+    def __getitem__(self, item):
+        return self._visible_column(item)
+
+
 class _CompatAdapter(_Adapter):
+    _reference_data_view = _CompatDataView
+
     def next(self, bar, broker):
         self._advance(bar, broker)
         strategy = self._strategy

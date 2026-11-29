@@ -11,7 +11,7 @@ from backtestingfx import Backtest, Strategy
 class Observe(Strategy):
 	def init(self):
 		print(self.data.index)       # Full prepared index
-		print(self.data.df.Signal)   # Aligned custom column
+		print(self.data.Signal)      # Aligned custom column
 
 	def next(self):
 		print(self.data.index[-1])   # Current source label
@@ -66,9 +66,15 @@ During `init()`, `self.data` exposes the full prepared history. During
 `next()`, it exposes the prefix through the current row. `self.index` is the
 zero-based row position.
 
-- `self.data.Close` and `self.data["Close"]` return the same NumPy view for
-  the current callback. The five names are case-sensitive and use the input
-  column dtypes. Numeric indexes and slices on `self.data` still return bars.
+- `self.data.Signal` and `self.data["Signal"]` return the same NumPy view for
+  the current callback. Column names are case-sensitive. Arrays use pandas'
+  NumPy conversion, including its handling of missing values. The frame at
+  `self.data.df` retains the original column dtypes.
+- Use bracket access for columns named `df`, `index`, or `pip`. Duplicate
+  custom names resolve to the last column, and `self.data["__index"]` gives the
+  visible index. In the FX strategy API, numeric indexes and slices on
+  `self.data` return bars. The compatibility API supports non-string column
+  labels through brackets.
 - `float(self.data.Close)` and `bool(self.data.Close)` use the last visible
   close. `self.data.pip` uses the median number of decimal places in the full
   close column, following backtesting.py 0.6.6.
@@ -78,9 +84,7 @@ zero-based row position.
 - `self.data.index` and `self.data.df` retain source labels, and custom
   columns stay aligned in `.df`. Treat the views as read-only.
 
-Indicator registration and named custom-column arrays are tracked in
-[#20](https://github.com/KhizarImran/backtestingfx/issues/20) and
-[#22](https://github.com/KhizarImran/backtestingfx/issues/22).
+Indicator registration is tracked in [#20](https://github.com/KhizarImran/backtestingfx/issues/20).
 
 Each run owns its frame and index snapshot. Strategy bar `timestamp` values and
 position `entry_time` values use source labels. Results retain native numeric
