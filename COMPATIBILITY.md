@@ -97,7 +97,7 @@ and returns the best Series for one of those four numeric objectives.
 | Area | Implemented | Follow-up |
 | --- | --- | --- |
 | Classes and imports | `backtestingfx.compat.Backtest`, `Strategy`, `Order`, `Position`, `Trade` | [#21](https://github.com/KhizarImran/backtestingfx/issues/21), [#25](https://github.com/KhizarImran/backtestingfx/issues/25) |
-| Data | OHLCV arrays and exact prepared pandas index | [Reference input](REFERENCE_INPUT.md), [#22](https://github.com/KhizarImran/backtestingfx/issues/22) for custom arrays |
+| Data | OHLCV and custom column arrays, with the exact prepared pandas index | [Reference input](REFERENCE_INPUT.md#strategy-and-result-labels) |
 | Indicators | Numeric arrays, callback slicing, and warmup | [#20](https://github.com/KhizarImran/backtestingfx/issues/20) for the full indicator contract |
 | Orders | Funded whole-unit market entries and explicit exits, with optional finalization | [#24](https://github.com/KhizarImran/backtestingfx/issues/24) for live orders, contingent exits with `trade_on_close`, and cancellation. [#62](https://github.com/KhizarImran/backtestingfx/issues/62) for fractional buying power and the default order size. |
 | Broker | Zero costs. Entry orders in one direction at a time. Use sizes that stay within buying power at execution. | [#63](https://github.com/KhizarImran/backtestingfx/issues/63) for costs, [#64](https://github.com/KhizarImran/backtestingfx/issues/64) for hedging and netting, [#65](https://github.com/KhizarImran/backtestingfx/issues/65) for buying-power checks and insolvency |

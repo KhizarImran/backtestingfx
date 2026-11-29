@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from backtestingfx._timestamps import UNITS, index_seconds, timestamp_value
 from backtestingfx._input import (
-    REFERENCE_OHLCV, InputMode, ReferenceSnapshot, prepare_reference, reference_columns,
+    InputMode, ReferenceSnapshot, prepare_reference, reference_columns,
 )
 
 
@@ -89,10 +89,11 @@ class _StrategyColumn(np.ndarray):
 
 
 class _ReferenceDataView(_DataView):
-    __slots__ = ("_columns", "_visible", "_pip")
+    __slots__ = ("_column_offsets", "_columns", "_visible", "_pip")
 
     def __init__(self, bars, snapshot):
         super().__init__(bars, snapshot)
+        self._column_offsets = {name: offset for offset, name in enumerate(snapshot.frame.columns)}
         self._columns = {}
         self._visible = {}
         self._pip = None
@@ -102,25 +103,29 @@ class _ReferenceDataView(_DataView):
         self._visible.clear()
 
     def _column(self, name):
-        if name not in REFERENCE_OHLCV:
-            raise KeyError(name)
+        if isinstance(name, str) and name == "__index":
+            return self._snapshot.index
         if name not in self._columns:
             self._columns[name] = _StrategyColumn(
-                self._snapshot.frame[name], self._snapshot.index,
+                self._snapshot.frame.iloc[:, self._column_offsets[name]], self._snapshot.index,
             )
         return self._columns[name]
 
     def __getitem__(self, item):
         if not isinstance(item, str):
             return super().__getitem__(item)
+        return self._visible_column(item)
+
+    def _visible_column(self, item):
         if item not in self._visible:
             self._visible[item] = self._column(item)[:self._len]
         return self._visible[item]
 
     def __getattr__(self, name):
-        if name in REFERENCE_OHLCV:
-            return self[name]
-        raise AttributeError(f"Column {name!r} not in data")
+        try:
+            return self._visible_column(name)
+        except KeyError:
+            raise AttributeError(f"Column {name!r} not in data") from None
 
     @property
     def pip(self):
@@ -221,6 +226,8 @@ class Strategy:
 
 
 class _Adapter:
+    _reference_data_view = _ReferenceDataView
+
     def __init__(self, strategy, snapshot=None):
         self._strategy = strategy
         self._index = 0
@@ -230,7 +237,7 @@ class _Adapter:
         self._strategy._bars = bars
         self._strategy._snapshot = self._snapshot
         if self._snapshot is not None:
-            self._strategy._data_view = _ReferenceDataView(bars, self._snapshot)
+            self._strategy._data_view = self._reference_data_view(bars, self._snapshot)
         elif self._strategy._queued_execution:
             self._strategy._data_view = _DataView(bars)
         if self._strategy._data_view is not None:
