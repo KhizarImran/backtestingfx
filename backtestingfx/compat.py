@@ -2,6 +2,7 @@
 
 import itertools
 import math
+import sys
 from dataclasses import dataclass
 
 import numpy as np
@@ -13,13 +14,14 @@ from backtestingfx.backtest import _Adapter, _ReferenceDataView, _StrategyColumn
 
 
 __all__ = ("Backtest", "Strategy", "Order", "Position", "Trade")
+_FULL_EQUITY = 1 - sys.float_info.epsilon
 
 
 @dataclass(frozen=True)
 class Order:
     """A submitted market order. Live inspection and cancellation are tracked in #24."""
 
-    size: int
+    size: float
 
     @property
     def is_long(self):
@@ -140,10 +142,10 @@ class Strategy(_FxStrategy):
         indicator.scatter = scatter
         return indicator
 
-    def buy(self, *, size=.9999, limit=None, stop=None, sl=None, tp=None, tag=None):
+    def buy(self, *, size=_FULL_EQUITY, limit=None, stop=None, sl=None, tp=None, tag=None):
         return self._market_order(super().buy, 1, size, limit, stop, sl, tp, tag)
 
-    def sell(self, *, size=.9999, limit=None, stop=None, sl=None, tp=None, tag=None):
+    def sell(self, *, size=_FULL_EQUITY, limit=None, stop=None, sl=None, tp=None, tag=None):
         return self._market_order(super().sell, -1, size, limit, stop, sl, tp, tag)
 
     def _market_order(self, submit, side, size, limit, stop, sl, tp, tag):
@@ -151,15 +153,13 @@ class Strategy(_FxStrategy):
             raise NotImplementedError("limit, stop, SL, TP, and tags are tracked in #24 and #25")
         if isinstance(size, (bool, np.bool_)) or not math.isfinite(size) or size <= 0:
             raise ValueError("size must be a positive number")
-        if size < 1:
-            raise NotImplementedError("fractional buying-power sizing is tracked in #62")
-        if int(size) != size:
+        if size >= 1 and int(size) != size:
             raise ValueError("unit size must be a whole number")
         if self._submission_side == -side or self.position.size * side < 0:
             raise NotImplementedError("opposing orders and FIFO netting are tracked in #64")
         submit(size)
         self._submission_side = side
-        return Order(side * int(size))
+        return Order(side * size)
 
     def execution_warmup(self):
         self._visible_indicators = {
@@ -206,8 +206,7 @@ class Backtest:
         if not isinstance(strategy, type) or not issubclass(strategy, Strategy):
             raise TypeError("strategy must be a backtestingfx.compat.Strategy subclass")
         for name, value, default, issue in (
-            ("spread", spread, 0., 63), ("commission", commission, 0., 63),
-            ("margin", margin, 1., 65), ("hedging", hedging, False, 64),
+            ("hedging", hedging, False, 64),
             ("exclusive_orders", exclusive_orders, False, 64),
         ):
             if value != default:
@@ -217,6 +216,19 @@ class Backtest:
                 raise TypeError(f"{name} must be a bool")
         if trade_on_close:
             raise NotImplementedError("trade_on_close with contingent exits is tracked in #24")
+        if callable(commission):
+            raise NotImplementedError("callable commission is tracked in #63")
+        try:
+            fixed, relative = commission
+        except TypeError:
+            fixed, relative = 0., commission
+        if not math.isfinite(fixed) or fixed < 0 or not -.1 <= relative < .1:
+            raise ValueError("commission requires a nonnegative finite fixed fee and a rate in [-.1, .1)")
+        if not math.isfinite(spread) or not 0 <= spread < 1:
+            raise ValueError("spread must be in [0, 1)")
+        if not 0 < margin <= 1 or not math.isfinite(1. / margin):
+            raise ValueError("margin must be in (0, 1] with finite leverage")
+        self._reference_sizing = (spread, fixed, relative, margin)
         self._engine = _FxBacktest(
             data, cash=cash, contract_size=1, data_mode="reference",
             trade_on_close=trade_on_close, finalize_trades=finalize_trades,
@@ -225,7 +237,9 @@ class Backtest:
 
     def run(self, **kwargs):
         strategy = self._strategy(None, None, kwargs)
-        stats = self._engine._run_strategy(lambda: strategy, _CompatAdapter)
+        stats = self._engine._run_strategy(
+            lambda: strategy, _CompatAdapter, reference_sizing=self._reference_sizing,
+        )
         for name, values in strategy._visible_indicators.items():
             setattr(strategy, name, values)
         pnl = pd.Series([trade.pnl for trade in stats.trades], dtype=float)

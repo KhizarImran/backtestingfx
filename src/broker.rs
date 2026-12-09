@@ -63,6 +63,24 @@ struct Settlement {
     swap: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReferenceSizing {
+    pub spread: f64,
+    pub fixed: f64,
+    pub relative: f64,
+    pub leverage: f64,
+}
+
+impl ReferenceSizing {
+    fn entry_price(self, is_long: bool, price: f64) -> f64 {
+        price * (1.0 + if is_long { self.spread } else { -self.spread })
+    }
+
+    fn commission(self, units: f64, price: f64) -> f64 {
+        self.fixed + units * price * self.relative
+    }
+}
+
 #[pyclass]
 pub struct Broker {
     #[pyo3(get)]
@@ -82,6 +100,7 @@ pub struct Broker {
     pub(crate) risk: RiskState,
     pub(crate) order_rejections: Vec<OrderRejection>,
     market_orders: Option<VecDeque<MarketOrder>>,
+    pub(crate) reference_sizing: Option<ReferenceSizing>,
 }
 
 // Rust-internal only, not exposed to Python
@@ -94,16 +113,29 @@ impl Broker {
         midpoint + self.spread / 2.0
     }
 
+    fn mark_price(&self, is_long: bool, price: f64) -> f64 {
+        if self.reference_sizing.is_some() {
+            price
+        } else if is_long {
+            self.bid(price)
+        } else {
+            self.ask(price)
+        }
+    }
+
+    fn commission_at(&self, size: f64, price: f64) -> f64 {
+        self.reference_sizing.map_or_else(
+            || self.commission * size,
+            |config| config.commission(size, price),
+        )
+    }
+
     // Closing a position, part of a position, or a whole book all do the same four things:
     // work out the fill price, work out the PnL, charge commission, record the Trade.
     // `lots` is how much of the position to close, so a partial close is the same code
     // with a smaller number.
     fn settlement(&self, position: &Position, lots: f64, price: f64) -> Settlement {
-        let close_price = if position.is_long {
-            self.bid(price)
-        } else {
-            self.ask(price)
-        };
+        let close_price = self.mark_price(position.is_long, price);
 
         let pnl = if position.is_long {
             (close_price - position.entry_price) * lots * self.contract_size * self.quote_to_account
@@ -114,7 +146,7 @@ impl Broker {
         // entry commission was already taken out of cash when the position opened,
         // so cash only pays the exit leg here — but the Trade records both, because
         // a trade's PnL should be what the round trip actually cost.
-        let commission = self.commission * lots;
+        let commission = self.commission_at(lots, close_price);
         // Financing is already in cash. Allocate it only to the trade's result.
         let swap = if lots == position.lot_size {
             position.swap
@@ -142,7 +174,7 @@ impl Broker {
             exit_price: close_price,
             lot_size: lots,
             is_long: position.is_long,
-            pnl: pnl - commission * 2.0 + swap,
+            pnl: pnl - (commission + self.commission_at(lots, position.entry_price)) + swap,
             entry_timestamp: position.entry_timestamp,
             exit_timestamp: timestamp,
             swap,
@@ -299,6 +331,7 @@ impl Broker {
             risk: RiskState::Disabled,
             order_rejections: Vec::new(),
             market_orders: None,
+            reference_sizing: None,
         }
     }
 
@@ -323,6 +356,7 @@ impl Broker {
         if let Some(config) = self.risk.config() {
             broker.risk = RiskState::Active(config);
         }
+        broker.reference_sizing = self.reference_sizing;
         broker
     }
 
@@ -380,12 +414,14 @@ impl Broker {
             stop_loss,
             take_profit,
         } = entry;
-        let fill_price = if is_long {
+        let fill_price = if let Some(config) = self.reference_sizing {
+            config.entry_price(is_long, price)
+        } else if is_long {
             self.ask(price)
         } else {
             self.bid(price)
         };
-        self.cash -= self.commission * lot_size;
+        self.cash -= self.commission_at(lot_size, fill_price);
         let id = self.next_id;
         self.next_id += 1;
         self.positions.push(Position {
@@ -517,12 +553,12 @@ impl Broker {
             .iter()
             .map(|p| {
                 if p.is_long {
-                    (self.bid(current_price) - p.entry_price)
+                    (self.mark_price(true, current_price) - p.entry_price)
                         * p.lot_size
                         * self.contract_size
                         * self.quote_to_account
                 } else {
-                    (p.entry_price - self.ask(current_price))
+                    (p.entry_price - self.mark_price(false, current_price))
                         * p.lot_size
                         * self.contract_size
                         * self.quote_to_account
@@ -565,6 +601,46 @@ impl Broker {
         OrderResult {
             outcome: OrderOutcome::Rejected(rejection),
         }
+    }
+
+    fn resolve_reference_size(
+        &mut self,
+        entry: &mut Entry,
+        mark: f64,
+        config: ReferenceSizing,
+    ) -> bool {
+        let used: f64 = self
+            .positions
+            .iter()
+            .map(|p| p.lot_size * mark / config.leverage)
+            .sum();
+        let buying_power = (self.equity(mark) - used).max(0.0) * config.leverage;
+        let requested = entry.lot_size;
+        let cost = config.entry_price(entry.is_long, entry.price)
+            + config.commission(requested, entry.price) / requested;
+        let units = if requested < 1.0 {
+            let budget = buying_power * requested;
+            // Python float // uses the remainder, not a division that may
+            // already have rounded up to an integer.
+            ((budget - budget % cost) / cost).round()
+        } else {
+            requested
+        };
+        let required = units * cost;
+        if units.is_finite() && required.is_finite() && units >= 1.0 && required <= buying_power {
+            entry.lot_size = units;
+            return true;
+        }
+        self.reject(OrderRejection {
+            timestamp: entry.timestamp,
+            is_long: entry.is_long,
+            lot_size: requested,
+            price: entry.price,
+            reason: RejectionReason::InsufficientMargin,
+            equity_after_entry: None,
+            required_margin: None,
+        });
+        false
     }
 
     fn admit(&mut self, entry: &Entry) -> Option<OrderResult> {
@@ -773,6 +849,12 @@ impl Broker {
                     MarketOrder::Entry(mut entry) => {
                         entry.price = price;
                         entry.timestamp = timestamp;
+                        if let Some(config) = self.reference_sizing {
+                            // Fill at the open; value existing exposure at the close.
+                            if !self.resolve_reference_size(&mut entry, bar.close, config) {
+                                continue;
+                            }
+                        }
                         let (has_stop, has_target) =
                             (entry.stop_loss.is_some(), entry.take_profit.is_some());
                         if let OrderOutcome::Filled(id) = self.open(entry).outcome {
