@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- `backtestingfx.compat` market orders accept whole units or a fraction of
+  available buying power and resolve the default size at the fill. Compatibility
+  sizing accounts for spread, fixed and relative commissions, and leverage
+  without changing the FX lot API.
+
 ## [0.3.0] - 2026-11-19
 
 ### Added
