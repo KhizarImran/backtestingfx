@@ -432,7 +432,7 @@ class Backtest:
 
         return self._run_strategy(self._strategy_class, _Adapter)
 
-    def _run_strategy(self, make_strategy, adapter):
+    def _run_strategy(self, make_strategy, adapter, *, reference_sizing=None):
         self._stats = None
         self._report_df = None
         self._report_timestamps = None
@@ -441,6 +441,8 @@ class Backtest:
         snapshot = ReferenceSnapshot(report_df) if self._data_mode is InputMode.REFERENCE else None
         columns = self._bar_columns(report_df)
         engine = self._engine(report_df, columns)
+        if reference_sizing is not None:
+            engine._set_reference_sizing(*reference_sizing)
         strategy = make_strategy()
         stats = engine.run(adapter(strategy, snapshot))
         if snapshot is not None or self._execution_timing is not None:

@@ -1,4 +1,4 @@
-use crate::broker::Broker;
+use crate::broker::{Broker, ReferenceSizing};
 use crate::data::{self, BarColumns, DataError, InputValidation};
 use crate::execution::{ExecutionTiming, MarketFill};
 use crate::margin::{MarginConfig, MarginError};
@@ -376,6 +376,15 @@ impl Engine {
         self.execution = Some(ExecutionTiming {
             market_fill,
             finalize_trades,
+        });
+    }
+
+    fn _set_reference_sizing(&mut self, spread: f64, fixed: f64, relative: f64, margin: f64) {
+        self.broker.reference_sizing = Some(ReferenceSizing {
+            spread,
+            fixed,
+            relative,
+            leverage: 1.0 / margin,
         });
     }
 
