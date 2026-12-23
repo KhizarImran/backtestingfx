@@ -59,6 +59,8 @@ class _DataView:
 
 
 class _StrategyColumn(np.ndarray):
+    name = _index = None
+
     def __new__(cls, series, index):
         column = np.asarray(series).view(cls)
         column.name = series.name
@@ -66,8 +68,9 @@ class _StrategyColumn(np.ndarray):
         return column
 
     def __array_finalize__(self, source):
-        self.name = getattr(source, "name", None)
-        self._index = getattr(source, "_index", None)
+        # Runs for every slice on every bar, so copy the metadata in one step.
+        if isinstance(source, _StrategyColumn):
+            self.__dict__.update(source.__dict__)
 
     def __bool__(self):
         return bool(self[-1]) if self.ndim and self.shape[0] else super().__bool__()
@@ -83,8 +86,9 @@ class _StrategyColumn(np.ndarray):
     @property
     def df(self):
         values = np.atleast_2d(np.asarray(self))
+        columns = self.name if isinstance(self.name, list) else [self.name] * len(values)
         return pd.DataFrame(
-            values.T, index=self._index[:values.shape[1]], columns=[self.name] * len(values),
+            values.T, index=self._index[:values.shape[1]], columns=columns,
         )
 
 
@@ -332,6 +336,7 @@ class Backtest:
         if margin is not None and not isinstance(margin, _rust.MarginConfig):
             raise TypeError("margin must be a MarginConfig or None")
         self._margin = margin
+        self._reference_broker = None
         if timestamp_unit is not None and (
             not isinstance(timestamp_unit, str) or timestamp_unit not in UNITS
         ):
@@ -424,6 +429,8 @@ class Backtest:
         )
         if self._execution_timing is not None:
             engine._set_execution_timing(*self._execution_timing)
+        if self._reference_broker is not None:
+            engine._set_reference_broker(*self._reference_broker)
         return engine
 
     def run(self):
@@ -432,7 +439,7 @@ class Backtest:
 
         return self._run_strategy(self._strategy_class, _Adapter)
 
-    def _run_strategy(self, make_strategy, adapter, *, reference_sizing=None):
+    def _run_strategy(self, make_strategy, adapter):
         self._stats = None
         self._report_df = None
         self._report_timestamps = None
@@ -441,8 +448,6 @@ class Backtest:
         snapshot = ReferenceSnapshot(report_df) if self._data_mode is InputMode.REFERENCE else None
         columns = self._bar_columns(report_df)
         engine = self._engine(report_df, columns)
-        if reference_sizing is not None:
-            engine._set_reference_sizing(*reference_sizing)
         strategy = make_strategy()
         stats = engine.run(adapter(strategy, snapshot))
         if snapshot is not None or self._execution_timing is not None:

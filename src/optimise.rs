@@ -2,18 +2,52 @@
 //!
 //! The strategy callback can't be used here — it runs in Python, so every bar would
 //! need the GIL and the threads below would just queue up behind each other. Instead
-//! Python sends one *signal array* per parameter combination: the target lot size for
-//! each bar (+0.1 long, -0.1 short, 0.0 flat). Producing those is cheap and vectorised
-//! in Python; consuming them is pure Rust, so the GIL can be released and the whole
-//! grid runs on real threads.
+//! Each parameter combination supplies a signal array: the target lot size for
+//! each bar (+0.1 long, -0.1 short, 0.0 flat). Rust callers use `run_signal_grid`
+//! directly, and Python releases the GIL while the native grid runs.
 
 #[cfg(test)]
 use crate::broker::Broker;
 use crate::engine::{Engine, SimulationError};
 use crate::stats::Stats;
 use crate::swap::SwapPlan;
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
+#[cfg(feature = "python")]
+use pyo3::{exceptions::PyValueError, prelude::*};
+use std::fmt;
+
+#[derive(Debug)]
+pub enum GridError {
+    Length {
+        signal: usize,
+        actual: usize,
+        expected: usize,
+    },
+    Nonfinite { signal: usize, bar: usize },
+    Simulation(SimulationError),
+}
+
+impl fmt::Display for GridError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Length { signal, actual, expected } => write!(
+                f, "signal {signal} has {actual} values, expected {expected} (one per bar)"
+            ),
+            Self::Nonfinite { signal, bar } => {
+                write!(f, "signal {signal} at bar {bar} must be finite")
+            }
+            Self::Simulation(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for GridError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Simulation(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// One simulation, driven by target lots per bar.
 ///
@@ -75,64 +109,60 @@ fn simulate(
     Ok(engine.run_stats(&broker, &equity_curve))
 }
 
-/// Run one simulation per signal array, in parallel, and return the Stats in order.
-///
-/// A free function rather than a method because PyO3 allows only one `#[pymethods]`
-/// block per class without the `multiple-pymethods` feature, and Engine already has one.
+/// Run one independent simulation per signal array in parallel; preserve input order.
+pub fn run_signal_grid(
+    engine: &Engine,
+    signals: &[impl AsRef<[f64]> + Sync],
+) -> Result<Vec<Stats>, GridError> {
+    let bars = engine.data.len();
+    for (signal, values) in signals.iter().enumerate() {
+        let values = values.as_ref();
+        if values.len() != bars {
+            return Err(GridError::Length { signal, actual: values.len(), expected: bars });
+        }
+    }
+    for (signal, values) in signals.iter().enumerate() {
+        if let Some(bar) = values.as_ref().iter().position(|value| !value.is_finite()) {
+            return Err(GridError::Nonfinite { signal, bar });
+        }
+    }
+
+    let plan = engine
+        .swap_plan()
+        .map_err(|error| GridError::Simulation(error.into()))?;
+    let plan = plan.as_ref();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let chunk = signals.len().div_ceil(threads).max(1);
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = signals
+            .chunks(chunk)
+            .map(|slice| {
+                scope.spawn(move || {
+                    slice.iter()
+                        .map(|target| simulate(engine, target.as_ref(), plan))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        handles.into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .map_err(GridError::Simulation)
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn run_grid(
     py: Python<'_>,
     engine: PyRef<'_, Engine>,
     signals: Vec<Vec<f64>>,
 ) -> PyResult<Vec<Stats>> {
-    let bars = engine.data.len();
-    if let Some(bad) = signals.iter().position(|s| s.len() != bars) {
-        return Err(PyValueError::new_err(format!(
-            "signal {} has {} values, expected {} (one per bar)",
-            bad,
-            signals[bad].len(),
-            bars
-        )));
-    }
-    for (signal_index, signal) in signals.iter().enumerate() {
-        if let Some(bar_index) = signal.iter().position(|value| !value.is_finite()) {
-            return Err(PyValueError::new_err(format!(
-                "signal {signal_index} at bar {bar_index} must be finite"
-            )));
-        }
-    }
-
     let engine: &Engine = &engine;
-    let plan = engine.swap_plan()?;
-    let plan = plan.as_ref();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let chunk = signals.len().div_ceil(threads).max(1);
-
-    // detach drops the GIL for the duration (it was `allow_threads` before PyO3 0.28).
-    // Without it the threads below spawn and immediately block, and the whole exercise
-    // buys nothing.
-    Ok(py.detach(|| {
-        // scope lets the threads borrow `engine` and `signals` directly: it guarantees
-        // they finish before it returns, so no Arc and no cloning the bars.
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = signals
-                .chunks(chunk)
-                .map(|slice| {
-                    scope.spawn(move || {
-                        slice
-                            .iter()
-                            .map(|s| simulate(engine, s, plan))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap())
-                .collect::<Result<Vec<_>, SimulationError>>()
-        })
-    })?)
+    py.detach(|| run_signal_grid(engine, &signals))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 #[cfg(test)]
@@ -260,8 +290,10 @@ mod tests {
         let engine = test_engine();
 
         // the bug this design rules out: state leaking from one run into the next
-        let first = simulate(&engine, &[1.0, 1.0], None).unwrap();
-        let second = simulate(&engine, &[1.0, 1.0], None).unwrap();
+        let runs = run_signal_grid(&engine, &[[1.0, 1.0], [1.0, 1.0]]).unwrap();
+        let [first, second] = runs.as_slice() else {
+            panic!("grid must return one result per signal");
+        };
 
         assert_eq!(first.final_cash, second.final_cash);
         assert_eq!(second.num_trades, 1);

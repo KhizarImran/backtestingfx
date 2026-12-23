@@ -6,8 +6,8 @@ use chrono::{
     DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc,
 };
 use chrono_tz::Tz;
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
+#[cfg(feature = "python")]
+use pyo3::{exceptions::PyValueError, prelude::*};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -61,24 +61,25 @@ impl fmt::Display for SwapError {
 
 impl std::error::Error for SwapError {}
 
+#[cfg(feature = "python")]
 impl From<SwapError> for PyErr {
     fn from(error: SwapError) -> Self {
         PyValueError::new_err(error.to_string())
     }
 }
 
-/// Signed account-currency cash per lot, with local rollover calendar settings.
-#[pyclass(frozen, from_py_object)]
-#[derive(Debug, Clone)]
-pub struct SwapConfig {
-    #[pyo3(get)]
-    long: f64,
-    #[pyo3(get)]
-    short: f64,
-    timezone: Tz,
-    time: NaiveTime,
-    weekdays: [f64; 7],
-    dates: BTreeMap<NaiveDate, f64>,
+python_fields! {
+    #[pyclass(frozen, from_py_object)]
+    /// Signed account-currency cash per lot, with local rollover calendar settings.
+    #[derive(Debug, Clone)]
+    pub struct SwapConfig {
+        long: f64 => pyo3(get),
+        short: f64 => pyo3(get),
+        timezone: Tz,
+        time: NaiveTime,
+        weekdays: [f64; 7],
+        dates: BTreeMap<NaiveDate, f64>,
+    }
 }
 
 impl SwapConfig {
@@ -209,6 +210,7 @@ fn local_datetime(time: DateTime<Utc>, timezone: Tz) -> Result<NaiveDateTime, Sw
         .ok_or(SwapError::CalendarRange)
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SwapConfig {
     #[new]

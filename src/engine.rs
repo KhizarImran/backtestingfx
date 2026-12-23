@@ -1,16 +1,21 @@
-use crate::broker::{Broker, ReferenceSizing};
-use crate::data::{self, BarColumns, DataError, InputValidation};
-use crate::execution::{ExecutionTiming, MarketFill};
-use crate::margin::{MarginConfig, MarginError};
+use crate::broker::Broker;
+#[cfg(feature = "python")]
+use crate::data::BarColumns;
+use crate::data::{self, DataError, InputValidation};
+use crate::execution::ExecutionTiming;
+#[cfg(feature = "python")]
+use crate::execution::MarketFill;
+use crate::margin::{MarginConfig, MarginError, ReferenceBroker};
 use crate::stats::Stats;
 use crate::strategy::Strategy;
 use crate::swap::{SwapConfig, SwapError, SwapPlan};
 use crate::types::Bar;
-use crate::validation;
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::PyList;
 use std::fmt;
+#[cfg(feature = "python")]
+use {
+    crate::validation,
+    pyo3::{exceptions::PyValueError, prelude::*, types::PyList},
+};
 
 #[derive(Debug)]
 pub enum SimulationError {
@@ -48,6 +53,7 @@ impl From<MarginError> for SimulationError {
     }
 }
 
+#[cfg(feature = "python")]
 impl From<SimulationError> for PyErr {
     fn from(error: SimulationError) -> Self {
         match error {
@@ -57,7 +63,7 @@ impl From<SimulationError> for PyErr {
     }
 }
 
-#[pyclass]
+#[cfg_attr(feature = "python", pyclass)]
 pub struct Engine {
     pub data: Vec<Bar>,
     pub broker: Broker,
@@ -85,6 +91,7 @@ impl Engine {
         self.run_loop(strategy, Some(&plan))
     }
 
+    #[cfg(feature = "python")]
     fn run_configured(&mut self, strategy: &mut dyn Strategy) -> Result<Stats, SimulationError> {
         let plan = self.swap_plan()?;
         self.run_loop(strategy, plan.as_ref())
@@ -103,6 +110,7 @@ impl Engine {
     fn require_calendar(&self) -> Result<(), SwapError> {
         match self.input_validation {
             InputValidation::StrictFx => Ok(()),
+            #[cfg(any(feature = "python", test))]
             InputValidation::ReferenceRows => Err(SwapError::ReferenceClock),
         }
     }
@@ -190,6 +198,7 @@ impl Engine {
 
 // ponytail: benchmark-only native strategy, mirrors examples/compare_bt.py SmaCrossFx.
 // Exists so we can time the pure-Rust engine path (no per-bar Python call) against run_py.
+#[cfg(feature = "python")]
 struct SmaCross {
     fast: usize,
     slow: usize,
@@ -197,6 +206,7 @@ struct SmaCross {
     closes: Vec<f64>,
 }
 
+#[cfg(feature = "python")]
 impl Strategy for SmaCross {
     fn next(&mut self, bar: &Bar, broker: &mut Broker) {
         self.closes.push(bar.close);
@@ -218,8 +228,10 @@ impl Strategy for SmaCross {
     }
 }
 
+#[cfg(feature = "python")]
 struct Noop;
 
+#[cfg(feature = "python")]
 impl Strategy for Noop {
     fn next(&mut self, _bar: &Bar, _broker: &mut Broker) {}
 }
@@ -233,6 +245,26 @@ impl Engine {
     pub fn with_margin(mut self, config: MarginConfig) -> Self {
         self.broker = self.broker.with_margin(config);
         self
+    }
+
+    /// Use reference margin, netting, and costs with queued unit-sized execution.
+    /// Set the FX spread and commission to zero; costs come from `policy`.
+    pub fn with_reference_broker(mut self, policy: ReferenceBroker) -> Option<Self> {
+        self.set_reference_broker(policy)?;
+        Some(self)
+    }
+
+    fn set_reference_broker(&mut self, policy: ReferenceBroker) -> Option<()> {
+        self.execution?;
+        if self.broker.contract_size != 1.0
+            || self.broker.quote_to_account != 1.0
+            || self.broker.commission != 0.0
+            || self.broker.spread != 0.0
+        {
+            return None;
+        }
+        self.broker.risk = crate::margin::RiskState::Active(MarginConfig::reference(policy)?);
+        Some(())
     }
 
     /// Construct an engine from checked market data; native configuration stays caller-owned.
@@ -280,6 +312,7 @@ impl Engine {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl Engine {
     #[staticmethod]
@@ -379,13 +412,30 @@ impl Engine {
         });
     }
 
-    fn _set_reference_sizing(&mut self, spread: f64, fixed: f64, relative: f64, margin: f64) {
-        self.broker.reference_sizing = Some(ReferenceSizing {
+    fn _set_reference_broker(
+        &mut self,
+        margin: f64,
+        spread: f64,
+        commission: (f64, f64),
+        hedging: bool,
+        exclusive_orders: bool,
+        commission_callback: Option<Py<PyAny>>,
+    ) -> PyResult<()> {
+        self.set_reference_broker(ReferenceBroker {
+            margin,
             spread,
-            fixed,
-            relative,
-            leverage: 1.0 / margin,
-        });
+            fixed_commission: commission.0,
+            relative_commission: commission.1,
+            hedging,
+            exclusive_orders,
+        })
+        .ok_or_else(|| {
+            PyValueError::new_err(
+                "reference broker requires queued unit execution, valid margin and valid costs",
+            )
+        })?;
+        self.broker.set_python_commission(commission_callback);
+        Ok(())
     }
 
     #[pyo3(name = "run")]
@@ -421,7 +471,8 @@ impl Engine {
                 if let Some(cursor) = &mut rollover {
                     cursor.apply_through(bar.timestamp, &mut b)?;
                 }
-                Self::begin_step(self.execution, &self.data, &mut b, index)?;
+                Self::begin_step(self.execution, &self.data, &mut b, index)
+                    .map_err(|error| b.python_error(error))?;
                 b.is_active()
             };
             if active {
@@ -429,20 +480,22 @@ impl Engine {
                     .bind(py)
                     .call_method1(next_name, (bar.clone(), broker_py.clone_ref(py)))?;
             }
-            let equity = broker_py.borrow_mut(py).end_bar(bar)?;
+            let mut broker = broker_py.borrow_mut(py);
+            let equity = broker.end_bar(bar).map_err(|error| broker.python_error(error))?;
             self.equity_curve.push(equity);
         }
 
+        let mut broker = broker_py.borrow_mut(py);
         Self::finish_run(
             self.execution,
             &self.data,
-            &mut broker_py.borrow_mut(py),
+            &mut broker,
             start,
             &mut self.equity_curve,
-        )?;
+        )
+        .map_err(|error| broker.python_error(error))?;
 
-        let b = broker_py.borrow(py);
-        Ok(self.run_stats(&b, &self.equity_curve))
+        Ok(self.run_stats(&broker, &self.equity_curve))
     }
 
     // ponytail: benchmark hook, runs the SMA strategy entirely in Rust via the native run() path.
@@ -471,6 +524,49 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_orders_and_costs_run_without_python() {
+        use crate::execution::{MarketFill, ReferenceOrder};
+
+        struct BuyLimit;
+        impl Strategy for BuyLimit {
+            fn next(&mut self, bar: &Bar, broker: &mut Broker) {
+                if bar.timestamp == 1 {
+                    broker.submit_reference_order(ReferenceOrder {
+                        size: 4.0,
+                        limit: Some(9.0),
+                        stop: None,
+                        stop_loss: None,
+                        take_profit: Some(12.0),
+                    }, bar.close).unwrap();
+                }
+            }
+        }
+
+        let data = vec![
+            Bar::new(0, 10.0, 10.0, 10.0, 10.0, 0.0),
+            Bar::new(1, 10.0, 10.0, 10.0, 10.0, 0.0),
+            Bar::new(2, 10.0, 11.0, 8.0, 10.0, 0.0),
+            Bar::new(3, 13.0, 13.0, 12.0, 13.0, 0.0),
+        ];
+        let mut engine = Engine::new(data, 100.0, 0.0, 0.0, 1.0, 1.0)
+            .with_execution_timing(ExecutionTiming {
+                market_fill: MarketFill::NextOpen,
+                finalize_trades: false,
+            })
+            .with_reference_broker(ReferenceBroker {
+                fixed_commission: 1.0,
+                ..ReferenceBroker::default()
+            })
+            .unwrap();
+        let stats = engine.run(&mut BuyLimit).unwrap();
+        assert_eq!(stats.num_trades, 1);
+        let trade = &stats.trades[0];
+        assert_eq!((trade.entry_timestamp, trade.exit_timestamp), (2, 3));
+        assert_eq!((trade.entry_price, trade.exit_price, trade.commission), (9.0, 13.0, 2.0));
+        assert_eq!(stats.final_equity, 114.0);
+    }
 
     #[test]
     fn row_clock_rejects_native_financing_before_callbacks_or_account_mutation() {

@@ -1,5 +1,74 @@
 # Matched comparison with backtesting.py
 
+Run `python examples/benchmark.py --compat` against installed release packages
+to compare `backtestingfx.compat` against backtesting.py 0.6.6. In this
+variant both libraries run the same strategy body through their public APIs,
+use zero costs, and compare the trade table, equity curve, and summary
+statistics after every timed pair. The timing includes setup, fills,
+callbacks, and result construction.
+
+Use `python examples/benchmark.py --brackets` for a higher-turnover workload:
+1,000-unit entries with SL/TP, a 0.01% entry spread, and a `$0.02 + 0.02%`
+commission per fill. It verifies the same outputs.
+
+Measured on Linux x86-64 with a Core i7-12700, CPython 3.14.10, Rust 1.100.1,
+pandas 3.1.2, and NumPy 2.5.5. The wheel was built from the compatibility changes
+on top of `ca906d4`. Times are median end-to-end milliseconds over five samples.
+
+| Workload | Bars | Matching trades | backtesting.py | backtestingfx.compat | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SMA market | 2,000 | 34 | 11.90 | 6.24 | 1.91× |
+| SMA market | 10,000 | 174 | 31.23 | 14.66 | 2.13× |
+| SMA market | 50,000 | 874 | 125.82 | 57.26 | 2.20× |
+| Market brackets | 2,000 | 250 | 17.67 | 6.96 | 2.54× |
+| Market brackets | 10,000 | 1,250 | 62.40 | 18.22 | 3.43× |
+| Market brackets | 50,000 | 6,250 | 284.46 | 77.50 | 3.67× |
+
+A later run, after live exit orders were added, measured 1.90–2.14× for SMA market
+orders and 2.38–3.18× for market brackets.
+
+### Optimization
+
+`python examples/benchmark_optimize.py` runs an SMA crossover over 10,000 bars and
+requires identical heatmaps. Medians of five pairs on the same 20-thread machine:
+
+| Search | backtesting.py | backtestingfx.compat | Speedup |
+| --- | ---: | ---: | ---: |
+| Grid, 48 runs | 678 ms | 471 ms | 1.44× |
+| Grid, 288 runs | 3,446 ms | 2,151 ms | 1.60× |
+| SAMBO, 60 tries | 2,325 ms | 1,712 ms | 1.36× |
+
+Both libraries fork worker processes for grids on Linux. On other platforms
+`backtestingfx.compat` runs grids sequentially; that case has not been compared.
+
+### Other libraries
+
+`python examples/benchmark_libraries.py docs/images` measures four libraries and draws the
+README charts. The README links to them by commit so they also render on PyPI; after
+redrawing, commit the images and update that commit in the links. Medians on a Core i7-12700 with CPython 3.12, after one untimed warmup
+(five samples per single run, three per grid):
+
+| Workload | backtestingfx | backtesting.py | backtrader | vectorbt |
+| --- | ---: | ---: | ---: | ---: |
+| One backtest, 2,000 bars | 1.2 ms | 12.5 ms | 69.1 ms | 5.7 ms |
+| One backtest, 10,000 bars | 4.1 ms | 31.1 ms | 336.5 ms | 13.8 ms |
+| One backtest, 50,000 bars | 18.9 ms | 123.9 ms | 1,678.1 ms | 57.1 ms |
+| One backtest, 200,000 bars | 77.0 ms | 475.5 ms | 7,003.4 ms | 240.9 ms |
+| 288-run grid, 10,000 bars | 157.8 ms | 2,248.8 ms | 23,131.5 ms | 554.0 ms |
+
+Versions: backtesting.py 0.6.6, backtrader 1.9.78.123, vectorbt 1.2.2, pandas 3.1.2, NumPy 2.5.5.
+
+- One long-only SMA crossover: 1,000 units, next-open fills, no costs, $10,000 cash.
+  Final equity must agree within 1e-6 for every run and every grid combination.
+- Timings include indicators, simulation, and each library's default result. Libraries
+  compute different statistics by default; backtrader's default observers are turned off.
+- vectorbt's compilation happens in the warmup, so its first run is slower than shown.
+- backtestingfx and vectorbt receive the grid as signal arrays. backtesting.py and backtrader
+  run a strategy per combination across worker processes, which includes process startup.
+- This is one simple strategy. Work done in Python callbacks narrows the gap.
+
+## Original FX comparison
+
 The timings below precede the issue #53 ingestion improvement. See the
 [ingestion benchmark](benchmark_ingestion.md) for current setup and total times
 using the same matched execution policy.

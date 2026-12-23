@@ -62,8 +62,9 @@ the comparisons against the pinned package.
 For a strategy within the coverage below, change the imports to
 `from backtestingfx.compat import Backtest, Strategy` and keep the strategy
 class body. You can keep using helpers from your installed `backtesting.lib`,
-such as `crossover`. The `backtestingfx.compat` module requires no
-backtesting.py installation of its own.
+such as `crossover`, or import the compatible helpers from `backtestingfx.lib`.
+The `backtestingfx.compat` and `backtestingfx.lib` modules do not require a
+backtesting.py installation.
 
 ### API reference
 
@@ -80,25 +81,37 @@ a class attribute. Call `self.I(fn, ...)` in `init()` and assign the
 returned array to an instance attribute so `next()` sees only data through
 the current bar. Non-scatter indicator warmup delays the first callback.
 
-Use `buy(size=...)` and `sell(size=...)` with a positive whole number of units
-or a fraction of available buying power (`0 < size < 1`). The default is
-just below 100% (`1 - sys.float_info.epsilon`), as in the reference.
-Market entries and explicit closes fill on the next open.
-The broker resolves fractions at execution, after any queued closes and
-earlier fills, and rounds down to whole units. It rejects orders that cannot
-be funded, including fractions that round to zero. `margin` is the fraction
-of position value required as collateral (for example, `.25` gives 4×
-leverage). `spread` is a relative entry-price adjustment; `commission` is a
-relative rate or a `(fixed_fee, relative_rate)` pair.
-Use `self.position.close()` or `trade.close(portion=...)` to queue exits.
+Use `buy(size=...)` and `sell(size=...)` with positive whole units or a
+fraction of buying power between zero and one. Omitting size requests
+just under 100% of buying power. The broker resolves fractions when an order fills
+and accepts a `margin` ratio in `(0, 1]`.
+Pass a commission rate, a `(fixed, relative)` pair, or
+`commission(signed_size, price)` returning a finite fee in account currency.
+Short sizes are negative, and the affordability check receives the requested
+size, which may be a fraction. Exceptions raised by the callable propagate
+to the caller of `run()`.
+Market entries and explicit closes fill on the next open by default, or the
+previous close with `trade_on_close=True`. Use
+`self.position.close()` or `trade.close(portion=...)` to queue exits.
 `Order` exposes the submitted signed size and direction. `Position`
 exposes current aggregate size and unrealized profit or loss. Each
 `Trade` in `self.trades` exposes size, entry price, bar, time, and
 unrealized profit or loss.
+`self.orders` lists live entries, explicit closes, and stop-loss/take-profit
+orders in queue order. Exit orders expose `parent_trade`; `is_contingent`
+distinguishes bracket orders from explicit closes. Canceling a bracket also
+clears its matching `trade.sl` or `trade.tp`. A partial close resizes the
+surviving bracket orders, and a full close removes them.
 
-`run()` returns a pandas Series with `Equity Final [$]`, `Return [%]`,
-`# Trades`, `SQN`, and `_strategy`. `optimize()` runs a parameter grid
-and returns the best Series for one of those four numeric objectives.
+`run()` returns backtesting.py-style summary metrics, `_strategy`, `_trades`,
+and `_equity_curve`. The tables preserve input labels and include indicator
+values at entries and exits. Trade sizes use integer units and prices use
+floats; the reference sometimes uses other numeric dtypes after partial
+closes or insolvency. `optimize()` supports grid constraints, callable
+objectives, seeded sampling, and optional heatmaps. Install
+`backtestingfx[sambo]` (Python 3.10+) for `method="sambo"`, which searches
+between the smallest and largest value of each numeric parameter and can
+return the raw result with `return_optimization=True`.
 
 ### Coverage matrix
 
@@ -106,19 +119,16 @@ and returns the best Series for one of those four numeric objectives.
 | --- | --- | --- |
 | Classes and imports | `backtestingfx.compat.Backtest`, `Strategy`, `Order`, `Position`, `Trade` | [#21](https://github.com/KhizarImran/backtestingfx/issues/21), [#25](https://github.com/KhizarImran/backtestingfx/issues/25) |
 | Data | OHLCV and custom column arrays, with the exact prepared pandas index | [Reference input](REFERENCE_INPUT.md#strategy-and-result-labels) |
-| Indicators | Numeric arrays, callback slicing, and warmup | [#20](https://github.com/KhizarImran/backtestingfx/issues/20) for the full indicator contract |
-| Orders | Whole-unit and fractional-buying-power market entries and explicit exits, with optional finalization | [#24](https://github.com/KhizarImran/backtestingfx/issues/24) for live orders, contingent exits with `trade_on_close`, and cancellation |
-| Broker | Relative spread, fixed and relative commissions, and leveraged buying-power checks for entries in one direction at a time | [#63](https://github.com/KhizarImran/backtestingfx/issues/63) for callable commissions, [#64](https://github.com/KhizarImran/backtestingfx/issues/64) for hedging and netting, [#65](https://github.com/KhizarImran/backtestingfx/issues/65) for insolvency |
-| Results and optimization | Four numeric results and a deterministic parameter grid | [#27](https://github.com/KhizarImran/backtestingfx/issues/27), [#28](https://github.com/KhizarImran/backtestingfx/issues/28), [#32](https://github.com/KhizarImran/backtestingfx/issues/32), [#33](https://github.com/KhizarImran/backtestingfx/issues/33) |
-| Plotting and helpers | Strategy code can use helpers from an installed backtesting.py package | [#29](https://github.com/KhizarImran/backtestingfx/issues/29), [#67](https://github.com/KhizarImran/backtestingfx/issues/67), [#68](https://github.com/KhizarImran/backtestingfx/issues/68), [#69](https://github.com/KhizarImran/backtestingfx/issues/69) |
+| Indicators | Numeric arrays, callback slicing, indicator names, and warmup | [#20](https://github.com/KhizarImran/backtestingfx/issues/20) for the full indicator contract |
+| Orders | Whole-unit and buying-power sizing; market, limit, stop and stop-limit entries; live entry and exit inspection and cancellation; mutable SL/TP; tagged and closed trades; optional finalization | Intrabar ambiguity warnings are emitted after the run. |
+| Broker | Margin ratio, fill-time affordability, insolvency, FIFO netting, hedging, exclusive orders, entry spread, and numeric, `(fixed, relative)`, or callable commissions | Affordability warnings are emitted after the run. |
+| Results and optimization | Trade and equity tables, summary metrics, `backtestingfx.lib.compute_stats`, sampled or exhaustive grids, and seeded SAMBO search | Grid runs use forked worker processes on Linux and are sequential elsewhere. SAMBO needs the `sambo` extra and Python 3.10+. |
+| Plotting and helpers | `backtestingfx.lib` provides crossover and quantile helpers, `SignalStrategy`, `TrailingStrategy`, `FractionalBacktest`, and `MultiBacktest` | [#29](https://github.com/KhizarImran/backtestingfx/issues/29) and [#67](https://github.com/KhizarImran/backtestingfx/issues/67) for plotting and additional helpers. Multi-dataset runs use the same workers as grids. |
 
 The top-level `backtestingfx` API provides FX lot sizing, quote conversion,
 swaps, and configurable maintenance margin. Its `data_mode="reference"`
 option changes how it reads data. Use `backtestingfx.compat` for the
 strategy API described above.
-Compatibility orders never multiply units by an FX contract size. A fraction
-of buying power still buys whole units; it is not fractional-asset scaling
-like backtesting.py's `FractionalBacktest`, which is not implemented here.
 
 ## Reproducibility
 
