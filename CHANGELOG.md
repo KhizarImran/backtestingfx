@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
-- The Cargo crate builds without Python. Native code imports `backtestingfx`
-  instead of `_backtestingfx`; the Python wheel keeps its existing imports.
+## [0.4.0] - 2026-12-23
+
+### Added
+- `backtestingfx.compat` runs backtesting.py 0.6.6 strategy classes on the Rust
+  engine by changing the import. See the [coverage matrix](COMPATIBILITY.md#strategy-compatibility).
+- Strategies can read custom input columns by name.
+- The Cargo crate builds without Python.
 - `backtestingfx.compat` supports buying-power sizing, leverage, FIFO netting,
   hedging, exclusive orders, entry spread, and numeric or callable commissions.
 - Added pending market, limit, stop and stop-limit orders, cancellation of
@@ -13,6 +18,13 @@
 - Added SAMBO (SCE-UA) optimization through the `sambo` extra.
 - Added Python strategy helpers, fractional-asset and multi-dataset backtests,
   and a native Rust signal-grid API.
+- Benchmarks against backtesting.py, backtrader, and vectorbt.
+
+### Migration
+- Rust code imports `backtestingfx` instead of `_backtestingfx`. Python imports
+  are unchanged.
+- The public Rust structs `Position`, `Trade`, and `Stats` have new fields, so
+  code that builds them with struct literals needs updating.
 
 ## [0.3.0] - 2026-11-19
 

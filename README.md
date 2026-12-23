@@ -103,9 +103,9 @@ so the report works offline without a server.
 pip install backtestingfx
 ```
 
-Requires Python 3.9+. The latest release is 0.3.0. The `backtestingfx.compat` and
-`backtestingfx.lib` modules and the standalone Rust crate are newer and
-[unreleased](CHANGELOG.md), so install from source to use them.
+Requires Python 3.9+. The import swap in [Quick Start](#quick-start) needs
+0.4.0 or later. Add SAMBO optimization with `pip install "backtestingfx[sambo]"`
+(Python 3.10+).
 
 To use the current source, clone this repository and install from its root:
 

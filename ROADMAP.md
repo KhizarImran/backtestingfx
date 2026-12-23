@@ -11,12 +11,12 @@ This is a prioritized backlog, not a release-date commitment. Linked issues
 contain acceptance criteria and current status; update this document when
 priorities or delivered capabilities change.
 
-## Implemented on main (unreleased)
+## Implemented
 
 - Reference DataFrame input and exact index labels through `data_mode="reference"`:
   [#66](https://github.com/KhizarImran/backtestingfx/issues/66), [input guide](REFERENCE_INPUT.md).
-- Opt-in `backtestingfx.compat` API for funded whole-unit market orders,
-  indicator crossover strategies, and parameter grids.
+- Opt-in `backtestingfx.compat` API for backtesting.py strategies: pending and
+  bracket orders, netting, hedging, costs, statistics, and optimization.
   [#61](https://github.com/KhizarImran/backtestingfx/issues/61) ·
   [Compatibility matrix](COMPATIBILITY.md#strategy-compatibility)
 
@@ -45,14 +45,15 @@ priorities or delivered capabilities change.
 ## 1. Core adoption (P1)
 
 - Time-varying quote-to-account conversion: [#12](https://github.com/KhizarImran/backtestingfx/issues/12).
-- Pending orders and risk sizing: [#24](https://github.com/KhizarImran/backtestingfx/issues/24), [#26](https://github.com/KhizarImran/backtestingfx/issues/26).
-- Strategy indicators, parameters, and named custom-column arrays. [#20](https://github.com/KhizarImran/backtestingfx/issues/20) · [#21](https://github.com/KhizarImran/backtestingfx/issues/21) · [#22](https://github.com/KhizarImran/backtestingfx/issues/22)
+- Risk sizing: [#26](https://github.com/KhizarImran/backtestingfx/issues/26).
+- Remaining strategy indicator and parameter compatibility. [#20](https://github.com/KhizarImran/backtestingfx/issues/20) · [#21](https://github.com/KhizarImran/backtestingfx/issues/21)
 - Result exports and accounting tests: [#32](https://github.com/KhizarImran/backtestingfx/issues/32), [#37](https://github.com/KhizarImran/backtestingfx/issues/37).
 - Wheel coverage, platform CI, and API documentation: [#35](https://github.com/KhizarImran/backtestingfx/issues/35), [#36](https://github.com/KhizarImran/backtestingfx/issues/36), [#40](https://github.com/KhizarImran/backtestingfx/issues/40).
 
 ## 2. Research usability and maturity (P2)
 
-- Optimization constraints and objectives: [#28](https://github.com/KhizarImran/backtestingfx/issues/28).
+- Plotting for `backtestingfx.compat` results: [#29](https://github.com/KhizarImran/backtestingfx/issues/29).
+- Parallel strategy grids on macOS and Windows.
 - Out-of-sample workflows and broader metrics: [#31](https://github.com/KhizarImran/backtestingfx/issues/31), [#33](https://github.com/KhizarImran/backtestingfx/issues/33).
 - Optimization benchmarks and practical tutorials: [#39](https://github.com/KhizarImran/backtestingfx/issues/39), [#41](https://github.com/KhizarImran/backtestingfx/issues/41).
 
