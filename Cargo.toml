@@ -2,13 +2,18 @@
 name = "backtestingfx"
 version = "0.3.0"
 edition = "2024"
+description = "Rust engine for FX strategy backtesting"
+license = "MIT"
+repository = "https://github.com/KhizarImran/backtestingfx"
 
 [lib]
-name = "_backtestingfx"
 crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3"]
 
 [dependencies]
 chrono = "0.4"
 chrono-tz = "0.10"
-pyo3 = { version = "0.28", features = ["extension-module"]}
+pyo3 = { version = "0.28", optional = true }
 csv = "1"

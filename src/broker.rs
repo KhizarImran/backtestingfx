@@ -1,14 +1,20 @@
+use crate::execution::ReferenceOrder;
 use crate::margin::{
     Liquidation, LiquidationReason, MarginConfig, MarginError, OrderOutcome, OrderRejection,
-    OrderResult, RejectionReason, RiskState,
+    OrderResult, ReferenceBroker, RejectionReason, RiskState,
 };
 use crate::swap::SwapError;
 use crate::types::{Bar, Position, SwapCharge, Trade};
-use crate::validation;
-use pyo3::prelude::*;
 use std::collections::VecDeque;
+#[cfg(feature = "python")]
+use {
+    crate::validation,
+    pyo3::{exceptions::PyValueError, prelude::*},
+    std::sync::{Arc, Mutex},
+};
 
 struct Entry {
+    order_id: Option<u64>,
     is_long: bool,
     price: f64,
     lot_size: f64,
@@ -19,8 +25,45 @@ struct Entry {
 
 enum MarketOrder {
     Entry(Entry),
-    Close { id: u64, size: CloseSize },
-    Bracket { id: u64, kind: Bracket },
+    Pending { id: u64, order: ReferenceOrder },
+    Exit { id: u64, position_id: u64, kind: ExitOrder },
+}
+
+enum ExitOrder {
+    Close(CloseSize),
+    Bracket(Bracket),
+}
+
+impl MarketOrder {
+    fn exit(next_id: &mut u64, position_id: u64, kind: ExitOrder) -> Self {
+        let id = *next_id;
+        *next_id += 1;
+        Self::Exit { id, position_id, kind }
+    }
+
+    fn id(&self) -> Option<u64> {
+        match self {
+            Self::Pending { id, .. } | Self::Exit { id, .. } => Some(*id),
+            Self::Entry(_) => None,
+        }
+    }
+}
+
+impl ExitOrder {
+    fn queue_bracket(
+        orders: &mut VecDeque<MarketOrder>,
+        next_id: &mut u64,
+        position_id: u64,
+        bracket: Bracket,
+    ) {
+        let stop = bracket == Bracket::Stop;
+        let order = MarketOrder::exit(next_id, position_id, Self::Bracket(bracket));
+        if stop {
+            orders.push_front(order);
+        } else {
+            orders.push_back(order);
+        }
+    }
 }
 
 enum CloseSize {
@@ -28,6 +71,7 @@ enum CloseSize {
     Partial(f64),
 }
 
+#[derive(PartialEq, Eq)]
 enum Bracket {
     Stop,
     Target,
@@ -59,29 +103,62 @@ impl Bracket {
 struct Settlement {
     close_price: f64,
     price_pnl: f64,
-    commission: f64,
+    exit_commission: f64,
+    total_commission: f64,
     swap: f64,
 }
 
-#[pyclass]
-pub struct Broker {
-    #[pyo3(get)]
-    pub cash: f64,
-    pub initial_cash: f64,
-    next_id: u64,
-    pub positions: Vec<Position>,
-    pub trade_history: Vec<Trade>,
-    pub commission: f64,
-    /// Full bid–ask width in price units; supplied prices are midpoints.
-    pub spread: f64,
-    pub contract_size: f64,
-    pub quote_to_account: f64,
-    #[pyo3(get)]
-    pub total_swap: f64,
-    pub swap_charges: Vec<SwapCharge>,
-    pub(crate) risk: RiskState,
-    pub(crate) order_rejections: Vec<OrderRejection>,
-    market_orders: Option<VecDeque<MarketOrder>>,
+impl Settlement {
+    fn cash_after(&self, cash: f64) -> f64 {
+        cash + (self.price_pnl - self.exit_commission)
+    }
+
+    fn pnl(&self) -> f64 {
+        self.price_pnl - self.total_commission + self.swap
+    }
+
+    fn checked_cash(&self, cash: f64) -> Result<f64, MarginError> {
+        let after = self.cash_after(cash);
+        if self.close_price.is_finite() && after.is_finite() && self.pnl().is_finite() {
+            Ok(after)
+        } else {
+            Err(MarginError::ArithmeticOverflow)
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+struct PythonCommission {
+    callback: Arc<Py<PyAny>>,
+    error: Mutex<Option<PyErr>>,
+}
+
+#[cfg(feature = "python")]
+type LiveOrder = (u64, f64, Option<f64>, Option<f64>, Option<u64>, bool);
+
+python_fields! {
+    #[pyclass]
+    pub struct Broker {
+        pub cash: f64 => pyo3(get),
+        pub initial_cash: f64,
+        next_id: u64,
+        next_order_id: u64,
+        pub positions: Vec<Position>,
+        pub trade_history: Vec<Trade>,
+        pub commission: f64,
+        /// Full bid–ask width in price units; supplied prices are midpoints.
+        pub spread: f64,
+        pub contract_size: f64,
+        pub quote_to_account: f64,
+        pub total_swap: f64 => pyo3(get),
+        pub swap_charges: Vec<SwapCharge>,
+        pub(crate) risk: RiskState,
+        pub(crate) order_rejections: Vec<OrderRejection>,
+        pub(crate) ambiguous_brackets: Vec<i64>,
+        market_orders: Option<VecDeque<MarketOrder>>,
+        #[cfg(feature = "python")]
+        python_commission: Option<PythonCommission>,
+    }
 }
 
 // Rust-internal only, not exposed to Python
@@ -98,23 +175,30 @@ impl Broker {
     // work out the fill price, work out the PnL, charge commission, record the Trade.
     // `lots` is how much of the position to close, so a partial close is the same code
     // with a smaller number.
-    fn settlement(&self, position: &Position, lots: f64, price: f64) -> Settlement {
+    fn fx_settlement(&self, position: &Position, lots: f64, price: f64) -> Settlement {
         let close_price = if position.is_long {
             self.bid(price)
         } else {
             self.ask(price)
         };
+        let fee = self.commission * lots;
+        self.settlement(position, lots, close_price, fee, 2.0 * fee)
+    }
 
+    fn settlement(
+        &self,
+        position: &Position,
+        lots: f64,
+        close_price: f64,
+        exit_commission: f64,
+        total_commission: f64,
+    ) -> Settlement {
         let pnl = if position.is_long {
             (close_price - position.entry_price) * lots * self.contract_size * self.quote_to_account
         } else {
             (position.entry_price - close_price) * lots * self.contract_size * self.quote_to_account
         };
 
-        // entry commission was already taken out of cash when the position opened,
-        // so cash only pays the exit leg here — but the Trade records both, because
-        // a trade's PnL should be what the round trip actually cost.
-        let commission = self.commission * lots;
         // Financing is already in cash. Allocate it only to the trade's result.
         let swap = if lots == position.lot_size {
             position.swap
@@ -124,28 +208,28 @@ impl Broker {
         Settlement {
             close_price,
             price_pnl: pnl,
-            commission,
+            exit_commission,
+            total_commission,
             swap,
         }
     }
 
-    fn settle(&mut self, position: &Position, lots: f64, price: f64, timestamp: i64) {
-        let Settlement {
-            close_price,
-            price_pnl: pnl,
-            commission,
-            swap,
-        } = self.settlement(position, lots, price);
-        self.cash += pnl - commission;
+    fn settle(&mut self, position: &Position, lots: f64, fill: Settlement, timestamp: i64) {
+        self.cash = fill.cash_after(self.cash);
         self.trade_history.push(Trade {
+            position_id: position.id,
+            entry_order_id: position.entry_order_id,
             entry_price: position.entry_price,
-            exit_price: close_price,
+            exit_price: fill.close_price,
             lot_size: lots,
             is_long: position.is_long,
-            pnl: pnl - commission * 2.0 + swap,
+            pnl: fill.pnl(),
+            commission: fill.total_commission,
             entry_timestamp: position.entry_timestamp,
             exit_timestamp: timestamp,
-            swap,
+            stop_loss: (lots == position.lot_size).then_some(position.stop_loss).flatten(),
+            take_profit: (lots == position.lot_size).then_some(position.take_profit).flatten(),
+            swap: fill.swap,
         });
     }
 
@@ -200,27 +284,16 @@ impl Broker {
     /// and targets there. Otherwise use the level, with stop-first range ordering.
     /// The engine calls this before the strategy, so new entries wait until the next bar.
     pub fn check_sl_tp(&mut self, bar: &Bar) -> Result<(), MarginError> {
-        if let RiskState::Failed { error, .. } = self.risk {
-            return Err(error);
-        }
-        if self.risk.config().is_some() {
-            let mut cash = self.cash;
-            for p in &self.positions {
-                if let Some(price) = Self::sl_tp_fill(p, bar) {
-                    cash = match self.checked_settlement_cash(p, p.lot_size, price, cash) {
-                        Ok(cash) => cash,
-                        Err(error) => return Err(self.fail(error)),
-                    };
-                }
-            }
-        }
+        let exits = self.positions.iter().filter_map(|p| Self::sl_tp_fill(p, bar).map(|price| (p, price)));
+        let mut fills = self.preflight_exits(exits).map_err(|error| self.fail(error))?;
         // Move the Vec out so settlement can borrow self while retain compacts
         // survivors in place. This preserves capacity and both observable orders,
         // without shifting the entire suffix after every triggered position.
         let mut positions = std::mem::take(&mut self.positions);
         positions.retain(|p| {
             if let Some(fill_price) = Self::sl_tp_fill(p, bar) {
-                self.settle(p, p.lot_size, fill_price, bar.timestamp);
+                let fill = fills.next().unwrap_or_else(|| self.fx_settlement(p, p.lot_size, fill_price));
+                self.settle(p, p.lot_size, fill, bar.timestamp);
                 false
             } else {
                 true
@@ -288,6 +361,7 @@ impl Broker {
             cash: initial_cash,
             initial_cash,
             next_id: 0,
+            next_order_id: 0,
             positions: Vec::new(),
             trade_history: Vec::new(),
             commission,
@@ -298,12 +372,27 @@ impl Broker {
             swap_charges: Vec::new(),
             risk: RiskState::Disabled,
             order_rejections: Vec::new(),
+            ambiguous_brackets: Vec::new(),
             market_orders: None,
+            #[cfg(feature = "python")]
+            python_commission: None,
         }
     }
 
     pub fn positions(&self) -> Vec<Position> {
         self.positions.clone()
+    }
+
+    pub fn margin(&self) -> Option<MarginConfig> {
+        self.risk.config()
+    }
+
+    pub fn account_status(&self) -> &'static str {
+        self.risk.status()
+    }
+
+    pub fn liquidation(&self) -> Option<Liquidation> {
+        self.risk.liquidation().cloned()
     }
 
     pub fn with_margin(mut self, config: MarginConfig) -> Self {
@@ -323,6 +412,13 @@ impl Broker {
         if let Some(config) = self.risk.config() {
             broker.risk = RiskState::Active(config);
         }
+        #[cfg(feature = "python")]
+        if let Some(commission) = &self.python_commission {
+            broker.python_commission = Some(PythonCommission {
+                callback: Arc::clone(&commission.callback),
+                error: Mutex::new(None),
+            });
+        }
         broker
     }
 
@@ -335,6 +431,7 @@ impl Broker {
         take_profit: Option<f64>,
     ) -> OrderResult {
         self.open(Entry {
+            order_id: None,
             is_long: true,
             price,
             lot_size,
@@ -353,6 +450,7 @@ impl Broker {
         take_profit: Option<f64>,
     ) -> OrderResult {
         self.open(Entry {
+            order_id: None,
             is_long: false,
             price,
             lot_size,
@@ -363,16 +461,99 @@ impl Broker {
     }
 
     fn open(&mut self, entry: Entry) -> OrderResult {
-        if let Some(orders) = &mut self.market_orders {
-            orders.push_back(MarketOrder::Entry(entry));
+        if self.market_orders.is_some() {
+            self.queue_entry(MarketOrder::Entry(entry));
             return OrderResult {
                 outcome: OrderOutcome::Queued,
             };
         }
+        self.fill_entry(entry, None)
+    }
+
+    fn queue_entry(&mut self, entry: MarketOrder) {
+        let Some(orders) = &mut self.market_orders else {
+            return;
+        };
+        let exclusive = self.risk.reference_policy().is_some_and(|policy| policy.exclusive_orders);
+        if exclusive {
+            orders.retain(|order| matches!(order, MarketOrder::Exit { kind: ExitOrder::Bracket(_), .. }));
+            for position in &self.positions {
+                orders.push_front(MarketOrder::exit(
+                    &mut self.next_order_id, position.id, ExitOrder::Close(CloseSize::Full),
+                ));
+            }
+        }
+        orders.push_back(entry);
+    }
+
+    /// Submit a reference market, stop, limit, or stop-limit order. Its ID is local to this run.
+    pub fn submit_reference_order(&mut self, order: ReferenceOrder, price: f64) -> Option<u64> {
+        let (_, policy) = self.risk.reference_margin()?;
+        self.market_orders.as_ref()?;
+        if !order.size.is_finite()
+            || order.size == 0.0
+            || (order.size.abs() >= 1.0 && order.size.fract() != 0.0)
+            || [order.limit, order.stop, order.stop_loss, order.take_profit]
+                .into_iter()
+                .flatten()
+                .any(|level| !level.is_finite() || level <= 0.0)
+        {
+            return None;
+        }
+        let buy = order.size > 0.0;
+        let entry = order
+            .limit
+            .or(order.stop)
+            .unwrap_or_else(|| policy.entry_price(price, buy));
+        let (lower, upper) = if buy {
+            (order.stop_loss, order.take_profit)
+        } else {
+            (order.take_profit, order.stop_loss)
+        };
+        if !(lower.unwrap_or(f64::NEG_INFINITY) < entry && entry < upper.unwrap_or(f64::INFINITY)) {
+            return None;
+        }
+        let id = self.next_order_id;
+        self.next_order_id += 1;
+        self.queue_entry(MarketOrder::Pending { id, order });
+        Some(id)
+    }
+
+    pub fn cancel_reference_order(&mut self, id: u64) -> bool {
+        let Some(orders) = &mut self.market_orders else {
+            return false;
+        };
+        let Some(index) = orders.iter().position(|order| order.id() == Some(id)) else {
+            return false;
+        };
+        if let Some(MarketOrder::Exit { position_id, kind: ExitOrder::Bracket(bracket), .. }) =
+            orders.remove(index)
+            && let Some(position) = self.positions.iter_mut().find(|p| p.id == position_id)
+        {
+            match bracket {
+                Bracket::Stop => position.stop_loss = None,
+                Bracket::Target => position.take_profit = None,
+            }
+        }
+        true
+    }
+
+    pub fn reference_orders(&self) -> impl Iterator<Item = (u64, ReferenceOrder)> + '_ {
+        self.market_orders
+            .iter()
+            .flatten()
+            .filter_map(|order| match order {
+                MarketOrder::Pending { id, order } => Some((*id, *order)),
+                _ => None,
+            })
+    }
+
+    fn fill_entry(&mut self, entry: Entry, prepared: Option<(f64, f64)>) -> OrderResult {
         if let Some(result) = self.admit(&entry) {
             return result;
         }
         let Entry {
+            order_id,
             is_long,
             price,
             lot_size,
@@ -380,16 +561,21 @@ impl Broker {
             stop_loss,
             take_profit,
         } = entry;
-        let fill_price = if is_long {
-            self.ask(price)
-        } else {
-            self.bid(price)
-        };
-        self.cash -= self.commission * lot_size;
+        let (fill_price, fee) = prepared.unwrap_or_else(|| {
+            if let Some(policy) = self.risk.reference_policy() {
+                let fill = policy.entry_price(price, is_long);
+                (fill, policy.commission(lot_size, fill))
+            } else {
+                let fill = if is_long { self.ask(price) } else { self.bid(price) };
+                (fill, self.commission * lot_size)
+            }
+        });
+        self.cash -= fee;
         let id = self.next_id;
         self.next_id += 1;
         self.positions.push(Position {
             id,
+            entry_order_id: order_id,
             entry_price: fill_price,
             lot_size,
             is_long,
@@ -414,11 +600,10 @@ impl Broker {
         }
         if let Some(index) = self.positions.iter().position(|p| p.id == id) {
             let p = &self.positions[index];
-            if let Err(error) = self.checked_settlement_cash(p, p.lot_size, price, self.cash) {
-                return Err(self.fail(error));
-            }
+            let fill = self.checked_settlement(p, p.lot_size, price, self.cash)
+                .map_err(|error| self.fail(error))?;
             let position = self.positions.remove(index);
-            self.settle(&position, position.lot_size, price, timestamp);
+            self.settle(&position, position.lot_size, fill, timestamp);
         }
         Ok(())
     }
@@ -448,18 +633,15 @@ impl Broker {
             return self.close_position(id, price, timestamp);
         }
 
-        if let Err(error) =
-            self.checked_settlement_cash(&self.positions[index], lot_size, price, self.cash)
-        {
-            return Err(self.fail(error));
-        }
+        let fill = self.checked_settlement(&self.positions[index], lot_size, price, self.cash)
+            .map_err(|error| self.fail(error))?;
 
         // Keep the original lots and financing for settlement before reducing
         // the survivor. Settlement also needs a separate borrow of self.
         let position = self.positions[index].clone();
         self.positions[index].lot_size -= lot_size;
         self.positions[index].swap -= position.swap * (lot_size / position.lot_size);
-        self.settle(&position, lot_size, price, timestamp);
+        self.settle(&position, lot_size, fill, timestamp);
         Ok(())
     }
 
@@ -471,18 +653,25 @@ impl Broker {
     /// is a legitimate thing to do, so that call belongs to the strategy. Returns false
     /// if no position has that id.
     pub fn update_sl(&mut self, id: u64, stop_loss: f64) -> bool {
+        self.set_bracket(id, Bracket::Stop, Some(stop_loss))
+    }
+
+    fn set_bracket(&mut self, id: u64, kind: Bracket, level: Option<f64>) -> bool {
         match self.positions.iter_mut().find(|p| p.id == id) {
             Some(position) => {
-                position.stop_loss = Some(stop_loss);
+                match kind {
+                    Bracket::Stop => position.stop_loss = level,
+                    Bracket::Target => position.take_profit = level,
+                }
                 if let Some(orders) = &mut self.market_orders {
                     orders.retain(|order| {
                         !matches!(order,
-                        MarketOrder::Bracket { id: other, kind: Bracket::Stop } if *other == id)
+                        MarketOrder::Exit { position_id: other, kind: ExitOrder::Bracket(existing), .. }
+                        if *other == id && *existing == kind)
                     });
-                    orders.push_front(MarketOrder::Bracket {
-                        id,
-                        kind: Bracket::Stop,
-                    });
+                    if level.is_some() {
+                        ExitOrder::queue_bracket(orders, &mut self.next_order_id, id, kind);
+                    }
                 }
                 true
             }
@@ -493,27 +682,29 @@ impl Broker {
     pub fn close_all(&mut self, price: f64, timestamp: i64) -> Result<(), MarginError> {
         if let Some(orders) = &mut self.market_orders {
             for position in &self.positions {
-                orders.push_front(MarketOrder::Close {
-                    id: position.id,
-                    size: CloseSize::Full,
-                });
+                orders.push_front(MarketOrder::exit(
+                    &mut self.next_order_id, position.id, ExitOrder::Close(CloseSize::Full),
+                ));
             }
             return Ok(());
         }
-        if let Err(error) = self.checked_close_cash(price) {
-            return Err(self.fail(error));
-        }
+        let mut fills = self.preflight_exits(self.positions.iter().map(|p| (p, price)))
+            .map_err(|error| self.fail(error))?;
         // take() hands us the Vec by value, so settle is free to borrow self mutably.
         // drain() would still be holding a borrow on self.positions here.
         for position in std::mem::take(&mut self.positions) {
-            self.settle(&position, position.lot_size, price, timestamp);
+            let fill = fills.next().unwrap_or_else(|| self.fx_settlement(&position, position.lot_size, price));
+            self.settle(&position, position.lot_size, fill, timestamp);
         }
         Ok(())
     }
 
     pub fn equity(&self, current_price: f64) -> f64 {
-        let unrealized: f64 = self
-            .positions
+        self.cash + self.unrealized_pnl(current_price)
+    }
+
+    fn unrealized_pnl(&self, current_price: f64) -> f64 {
+        self.positions
             .iter()
             .map(|p| {
                 if p.is_long {
@@ -528,9 +719,7 @@ impl Broker {
                         * self.quote_to_account
                 }
             })
-            .sum();
-
-        self.cash + unrealized
+            .sum()
     }
 }
 
@@ -568,7 +757,10 @@ impl Broker {
     }
 
     fn admit(&mut self, entry: &Entry) -> Option<OrderResult> {
-        self.risk.config()?;
+        if self.risk.config()?.is_reference() && self.is_active() {
+            // The queued reference fill checks buying power against the bar's close.
+            return None;
+        }
         let mut rejection = OrderRejection {
             timestamp: entry.timestamp,
             is_long: entry.is_long,
@@ -626,43 +818,94 @@ impl Broker {
         error
     }
 
-    fn checked_settlement_cash(
+    fn reference_commission(
+        &self,
+        policy: ReferenceBroker,
+        size: f64,
+        price: f64,
+    ) -> Result<f64, MarginError> {
+        #[cfg(feature = "python")]
+        if let Some(commission) = &self.python_commission {
+            let result = Python::attach(|py| {
+                let fee: f64 = commission.callback.call1(py, (size, price))?.extract(py)?;
+                if fee.is_finite() {
+                    Ok(fee)
+                } else {
+                    Err(PyValueError::new_err("commission callback must return a finite fee"))
+                }
+            });
+            return result.map_err(|error| {
+                // Preserve the original Python exception across the Rust execution path.
+                *commission.error.lock().unwrap() = Some(error);
+                MarginError::CommissionCallback
+            });
+        }
+        Ok(policy.commission(size.abs(), price))
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn set_python_commission(&mut self, callback: Option<Py<PyAny>>) {
+        self.python_commission = callback.map(|callback| PythonCommission {
+            callback: Arc::new(callback),
+            error: Mutex::new(None),
+        });
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn python_error(&mut self, error: MarginError) -> PyErr {
+        if error == MarginError::CommissionCallback
+            && let Some(commission) = &mut self.python_commission
+            && let Some(original) = commission.error.get_mut().unwrap().take()
+        {
+            return original;
+        }
+        error.into()
+    }
+
+    fn checked_settlement(
         &self,
         p: &Position,
         lots: f64,
         price: f64,
         cash: f64,
-    ) -> Result<f64, MarginError> {
+    ) -> Result<Settlement, MarginError> {
         if let RiskState::Failed { error, .. } = self.risk {
             return Err(error);
         }
-        if self.risk.config().is_none() {
-            return Ok(cash);
+        let fill = if let Some(policy) = self.risk.reference_policy() {
+            // Both reports use the closed trade's signed size, even for a partial exit.
+            let size = if p.is_long { lots } else { -lots };
+            let exit_fee = self.reference_commission(policy, size, price)?;
+            let entry_fee = self.reference_commission(policy, size, p.entry_price)?;
+            self.settlement(p, lots, price, exit_fee, exit_fee + entry_fee)
+        } else {
+            self.fx_settlement(p, lots, price)
+        };
+        if self.risk.config().is_some() {
+            fill.checked_cash(cash)?;
         }
-        let result = self.settlement(p, lots, price);
-        let after = cash + (result.price_pnl - result.commission);
-        if !result.close_price.is_finite()
-            || !after.is_finite()
-            || !(result.price_pnl - 2.0 * result.commission + result.swap).is_finite()
-        {
-            return Err(MarginError::ArithmeticOverflow);
-        }
-        Ok(after)
+        Ok(fill)
     }
 
-    /// Preflight the whole batch before any position, fee, or ledger is changed.
-    fn checked_close_cash(&self, price: f64) -> Result<(), MarginError> {
+    /// Retain the checked fills so a batch never calls user code again during settlement.
+    fn preflight_exits<'a>(
+        &self,
+        exits: impl Iterator<Item = (&'a Position, f64)>,
+    ) -> Result<std::vec::IntoIter<Settlement>, MarginError> {
         if let RiskState::Failed { error, .. } = self.risk {
             return Err(error);
         }
+        let mut fills = Vec::new();
         if self.risk.config().is_none() {
-            return Ok(());
+            return Ok(fills.into_iter());
         }
         let mut cash = self.cash;
-        for p in &self.positions {
-            cash = self.checked_settlement_cash(p, p.lot_size, price, cash)?;
+        for (position, price) in exits {
+            let fill = self.checked_settlement(position, position.lot_size, price, cash)?;
+            cash = fill.cash_after(cash);
+            fills.push(fill);
         }
-        Ok(())
+        Ok(fills.into_iter())
     }
 
     #[inline]
@@ -695,6 +938,9 @@ impl Broker {
         let result = self.close_all(price, timestamp);
         self.market_orders = orders;
         result?;
+        if config.is_reference() {
+            self.cash = 0.0;
+        }
         self.risk = RiskState::Liquidated {
             config,
             event: Liquidation {
@@ -714,8 +960,11 @@ impl Broker {
         self.market_orders = Some(VecDeque::new());
     }
 
-    pub(crate) fn discard_market_orders(&mut self) {
-        if let Some(orders) = &mut self.market_orders {
+    pub(crate) fn finish_market_orders(&mut self) {
+        // Reference strategies can inspect still-live orders in the run result.
+        if self.risk.reference_margin().is_none()
+            && let Some(orders) = &mut self.market_orders
+        {
             orders.clear();
         }
     }
@@ -725,7 +974,7 @@ impl Broker {
             return false;
         };
         if self.positions.iter().any(|position| position.id == id) {
-            orders.push_front(MarketOrder::Close { id, size });
+            orders.push_front(MarketOrder::exit(&mut self.next_order_id, id, ExitOrder::Close(size)));
         }
         true
     }
@@ -733,10 +982,9 @@ impl Broker {
     pub(crate) fn queue_finalization(&mut self) {
         if let Some(orders) = &mut self.market_orders {
             for position in self.positions.iter().rev() {
-                orders.push_front(MarketOrder::Close {
-                    id: position.id,
-                    size: CloseSize::Full,
-                });
+                orders.push_front(MarketOrder::exit(
+                    &mut self.next_order_id, position.id, ExitOrder::Close(CloseSize::Full),
+                ));
             }
         }
     }
@@ -748,7 +996,14 @@ impl Broker {
     ) -> Result<(), MarginError> {
         // Temporarily take the queue so broker operations settle fills immediately.
         let mut orders = self.market_orders.take().unwrap_or_default();
+        let closed = self.trade_history.len();
         let result = self.fill_market_orders(&mut orders, bar, price, timestamp);
+        if self.trade_history.len() != closed {
+            orders.retain(|order| match order {
+                MarketOrder::Exit { position_id, .. } => self.positions.iter().any(|p| p.id == *position_id),
+                _ => true,
+            });
+        }
         self.market_orders = Some(orders);
         result
     }
@@ -760,67 +1015,203 @@ impl Broker {
         price: f64,
         timestamp: i64,
     ) -> Result<(), MarginError> {
-        self.enforce_margin(bar.open, bar.timestamp)?;
+        if self.risk.reference_margin().is_none() {
+            self.enforce_margin(bar.open, bar.timestamp)?;
+        }
         if !self.is_active() {
             orders.clear();
             return Ok(());
         }
         loop {
             let mut new_brackets = false;
+            let mut new_targets = VecDeque::new();
             // Orders created by a fill join the next pass over this same candle.
             for order in std::mem::take(orders) {
                 match order {
                     MarketOrder::Entry(mut entry) => {
                         entry.price = price;
                         entry.timestamp = timestamp;
-                        let (has_stop, has_target) =
-                            (entry.stop_loss.is_some(), entry.take_profit.is_some());
-                        if let OrderOutcome::Filled(id) = self.open(entry).outcome {
-                            if has_stop {
-                                orders.push_front(MarketOrder::Bracket {
-                                    id,
-                                    kind: Bracket::Stop,
-                                });
+                        new_brackets |= self.fill_queued_entry(entry, bar.close, orders, &mut new_targets)?;
+                    }
+                    MarketOrder::Pending { id, mut order } => {
+                        let trigger = order.stop;
+                        let Some((price, timestamp)) = order.fill(bar, (price, timestamp)) else {
+                            orders.push_back(MarketOrder::Pending { id, order });
+                            continue;
+                        };
+                        let entry = Entry {
+                            order_id: Some(id),
+                            is_long: order.size > 0.0,
+                            price,
+                            lot_size: order.size.abs(),
+                            timestamp,
+                            stop_loss: order.stop_loss,
+                            take_profit: order.take_profit,
+                        };
+                        let has_brackets = self.fill_queued_entry(entry, bar.close, orders, &mut new_targets)?;
+                        let market = trigger.is_none() && order.limit.is_none();
+                        let clear_target = trigger.is_some()
+                            && order.limit.is_none()
+                            && order.take_profit.is_some_and(|target| {
+                                if order.size > 0.0 {
+                                    target <= bar.high
+                                        && order.stop_loss.is_none_or(|stop| stop < bar.low)
+                                } else {
+                                    target >= bar.low
+                                        && order.stop_loss.is_none_or(|stop| stop > bar.high)
+                                }
+                            });
+                        if has_brackets {
+                            if market || clear_target {
+                                new_brackets = true;
+                            } else if [order.stop_loss, order.take_profit]
+                                .into_iter()
+                                .flatten()
+                                .any(|level| bar.low <= level && level <= bar.high)
+                            {
+                                self.ambiguous_brackets.push(bar.timestamp);
                             }
-                            if has_target {
-                                orders.push_back(MarketOrder::Bracket {
-                                    id,
-                                    kind: Bracket::Target,
-                                });
-                            }
-                            new_brackets |= has_stop || has_target;
                         }
                     }
-                    MarketOrder::Close {
-                        id,
-                        size: CloseSize::Full,
+                    MarketOrder::Exit {
+                        position_id,
+                        kind: ExitOrder::Close(CloseSize::Full),
+                        ..
                     } => {
-                        self.close_position(id, price, timestamp)?;
+                        self.close_position(position_id, price, timestamp)?;
                     }
-                    MarketOrder::Close {
-                        id,
-                        size: CloseSize::Partial(lots),
+                    MarketOrder::Exit {
+                        position_id,
+                        kind: ExitOrder::Close(CloseSize::Partial(lots)),
+                        ..
                     } => {
-                        self.close_partial(id, lots, price, timestamp)?;
+                        self.close_partial(position_id, lots, price, timestamp)?;
                     }
-                    MarketOrder::Bracket { id, kind } => {
+                    MarketOrder::Exit { id, position_id, kind: ExitOrder::Bracket(kind) } => {
                         if let Some(position) =
-                            self.positions.iter().find(|position| position.id == id)
+                            self.positions.iter().find(|position| position.id == position_id)
                         {
                             if let Some(exit) = kind.fill(position, bar) {
-                                self.close_position(id, exit, bar.timestamp)?;
+                                self.close_position(position_id, exit, bar.timestamp)?;
                             } else {
-                                orders.push_back(MarketOrder::Bracket { id, kind });
+                                orders.push_back(MarketOrder::Exit { id, position_id, kind: ExitOrder::Bracket(kind) });
                             }
                         }
                     }
                 }
             }
+            // A new target joins behind all surviving orders from this pass.
+            orders.append(&mut new_targets);
             if !new_brackets {
                 break;
             }
         }
         self.enforce_margin(bar.close, bar.timestamp)
+    }
+
+    fn fill_queued_entry(
+        &mut self,
+        mut entry: Entry,
+        close: f64,
+        orders: &mut VecDeque<MarketOrder>,
+        targets: &mut VecDeque<MarketOrder>,
+    ) -> Result<bool, MarginError> {
+        let prepared = if let Some((config, policy)) = self.risk.reference_margin() {
+            let Some(fill) = self.prepare_reference_entry(&mut entry, close, config.clone(), policy)? else {
+                return Ok(false);
+            };
+            Some(fill)
+        } else {
+            None
+        };
+        let (has_stop, has_target) = (entry.stop_loss.is_some(), entry.take_profit.is_some());
+        if let OrderOutcome::Filled(id) = self.fill_entry(entry, prepared).outcome {
+            if has_stop {
+                ExitOrder::queue_bracket(orders, &mut self.next_order_id, id, Bracket::Stop);
+            }
+            if has_target {
+                ExitOrder::queue_bracket(targets, &mut self.next_order_id, id, Bracket::Target);
+            }
+            return Ok(has_stop || has_target);
+        }
+        Ok(false)
+    }
+
+    fn prepare_reference_entry(
+        &mut self,
+        entry: &mut Entry,
+        close: f64,
+        config: MarginConfig,
+        policy: ReferenceBroker,
+    ) -> Result<Option<(f64, f64)>, MarginError> {
+        let side = if entry.is_long { 1.0 } else { -1.0 };
+        let entry_price = policy.entry_price(entry.price, entry.is_long);
+        let order_fee = self.reference_commission(policy, side * entry.lot_size, entry.price)?;
+        let unit_cost = entry_price + order_fee / entry.lot_size;
+        let (mut equity, used) = self.valuation(close)?;
+        let mut buying_power = config.buying_power(equity, used);
+        if !unit_cost.is_finite() || !buying_power.is_finite() {
+            return Err(MarginError::ArithmeticOverflow);
+        }
+        if entry.lot_size < 1.0 && unit_cost > 0.0 {
+            let budget = buying_power * entry.lot_size;
+            // Python's positive float floor division uses the remainder to avoid
+            // rounding a ratio just below a whole unit up to that unit.
+            entry.lot_size = ((budget - budget % unit_cost) / unit_cost).round();
+        }
+        if entry.lot_size >= 1.0
+            && entry.price > 0.0
+            && !policy.hedging
+            && self.net_reference_entry(entry)?
+        {
+            if entry.lot_size == 0.0 {
+                return Ok(None);
+            }
+            let (net_equity, net_margin) = self.valuation(close)?;
+            equity = net_equity;
+            buying_power = config.buying_power(equity, net_margin);
+        }
+        if !buying_power.is_finite() {
+            return Err(MarginError::ArithmeticOverflow);
+        }
+        let cost = entry.lot_size * unit_cost;
+        if entry.lot_size >= 1.0 && entry.price > 0.0 && cost <= buying_power {
+            let fee = self.reference_commission(policy, side * entry.lot_size, entry_price)?;
+            if !(self.cash - fee).is_finite() {
+                return Err(MarginError::ArithmeticOverflow);
+            }
+            return Ok(Some((entry_price, fee)));
+        }
+        self.reject(OrderRejection {
+            timestamp: entry.timestamp,
+            is_long: entry.is_long,
+            lot_size: entry.lot_size,
+            price: entry.price,
+            reason: RejectionReason::InsufficientMargin,
+            equity_after_entry: Some(equity),
+            required_margin: None,
+        });
+        Ok(None)
+    }
+
+    fn net_reference_entry(&mut self, entry: &mut Entry) -> Result<bool, MarginError> {
+        // ponytail: reuse checked partial settlement per trade; a sweep over a very large
+        // book can pay for repeated Vec removals. Batch preflight/compaction if that dominates.
+        let mut netted = false;
+        while entry.lot_size > 0.0 {
+            let Some(position) = self
+                .positions
+                .iter()
+                .find(|position| position.is_long != entry.is_long)
+            else {
+                break;
+            };
+            let closing = position.lot_size.min(entry.lot_size);
+            self.close_partial(position.id, closing, entry.price, entry.timestamp)?;
+            entry.lot_size -= closing;
+            netted = true;
+        }
+        Ok(netted)
     }
 
     #[inline]
@@ -843,6 +1234,7 @@ impl Broker {
 }
 
 // Python inputs are checked before the native methods can mutate account state.
+#[cfg(feature = "python")]
 #[pymethods]
 impl Broker {
     #[new]
@@ -891,18 +1283,102 @@ impl Broker {
     }
 
     #[getter]
-    pub fn margin(&self) -> Option<MarginConfig> {
-        self.risk.config()
+    fn _position_size(&self) -> f64 {
+        self.positions.iter().map(|p| if p.is_long { p.lot_size } else { -p.lot_size }).sum()
+    }
+
+    fn _position_pl(&self, price: f64) -> f64 {
+        self.unrealized_pnl(price)
     }
 
     #[getter]
-    pub fn account_status(&self) -> &'static str {
-        self.risk.status()
+    fn _position_invested(&self) -> f64 {
+        self.positions.iter().map(|p| p.lot_size * p.entry_price).sum()
     }
 
-    #[getter]
-    pub fn liquidation(&self) -> Option<Liquidation> {
-        self.risk.liquidation().cloned()
+    fn _submit_reference_order(
+        &mut self,
+        price: f64,
+        size: f64,
+        limit: Option<f64>,
+        stop: Option<f64>,
+        stop_loss: Option<f64>,
+        take_profit: Option<f64>,
+    ) -> PyResult<u64> {
+        let order = ReferenceOrder { size, limit, stop, stop_loss, take_profit };
+        self.submit_reference_order(order, price).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "invalid order size or price levels: SL and TP must bracket the entry in trade direction",
+            )
+        })
+    }
+
+    fn _cancel_reference_order(&mut self, id: u64) -> bool {
+        self.cancel_reference_order(id)
+    }
+
+    fn _reference_order_stop(&self, id: u64) -> Option<f64> {
+        self.reference_orders().find(|(order_id, _)| *order_id == id)?.1.stop
+    }
+
+    fn _reference_order_is_live(&self, id: u64) -> bool {
+        self.market_orders.iter().flatten().any(|order| order.id() == Some(id))
+    }
+
+    fn _reference_orders(&self) -> Vec<LiveOrder> {
+        self.market_orders.iter().flatten().filter_map(|order| match order {
+            MarketOrder::Pending { id, order } => {
+                Some((*id, order.size, order.limit, order.stop, None, false))
+            }
+            MarketOrder::Exit { id, position_id, kind } => {
+                let position = self.positions.iter().find(|p| p.id == *position_id)?;
+                let (lots, limit, stop, contingent) = match kind {
+                    ExitOrder::Close(CloseSize::Full) => (position.lot_size, None, None, false),
+                    ExitOrder::Close(CloseSize::Partial(lots)) => (*lots, None, None, false),
+                    ExitOrder::Bracket(Bracket::Stop) => (position.lot_size, None, position.stop_loss, true),
+                    ExitOrder::Bracket(Bracket::Target) => (position.lot_size, position.take_profit, None, true),
+                };
+                let size = if position.is_long { -lots } else { lots };
+                Some((*id, size, limit, stop, Some(*position_id), contingent))
+            }
+            MarketOrder::Entry(_) => None,
+        }).collect()
+    }
+
+    fn _set_reference_exit(&mut self, id: u64, stop: bool, level: Option<f64>) -> PyResult<()> {
+        if let Some(level) = level {
+            validation::positive(if stop { "sl" } else { "tp" }, level)?;
+        }
+        let kind = if stop { Bracket::Stop } else { Bracket::Target };
+        self.set_bracket(id, kind, level);
+        Ok(())
+    }
+
+    fn _position_by_id(&self, id: u64) -> Option<Position> {
+        self.positions.iter().find(|position| position.id == id).cloned()
+    }
+
+    fn _closed_trade_by_id(&self, id: u64) -> Option<Trade> {
+        self.trade_history.iter().rev().find(|trade| trade.position_id == id).cloned()
+    }
+
+    fn _closed_trades(&self) -> Vec<Trade> {
+        self.trade_history.clone()
+    }
+
+    #[getter(margin)]
+    fn py_margin(&self) -> Option<MarginConfig> {
+        self.margin()
+    }
+
+    #[getter(account_status)]
+    fn py_account_status(&self) -> &'static str {
+        self.account_status()
+    }
+
+    #[getter(liquidation)]
+    fn py_liquidation(&self) -> Option<Liquidation> {
+        self.liquidation()
     }
 
     #[getter]

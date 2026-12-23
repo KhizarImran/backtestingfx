@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/backtestingfx)](https://pypi.org/project/backtestingfx/)
 
-A Rust-powered FX backtesting library for Python. Write your strategy in Python, let Rust handle the heavy lifting.
+A Rust backtesting engine for FX, usable from Rust and Python.
 
 Inspired by [backtesting.py](https://kernc.github.io/backtesting.py/) but built specifically for forex — lot sizes, pip-based PnL, stop loss, take profit, and realistic account currency conversion.
 
@@ -98,8 +98,8 @@ development setup.
 
 ## backtesting.py compatibility
 
-Use the opt-in `backtestingfx.compat` namespace to run a funded, whole-unit
-market strategy on the Rust engine. The compatibility target is backtesting.py
+Use the opt-in `backtestingfx.compat` namespace to run a market strategy with
+whole-unit or buying-power sizing on the Rust engine. The compatibility target is backtesting.py
 0.6.6. See the [API reference and coverage matrix](COMPATIBILITY.md#strategy-compatibility)
 for supported methods and the issues tracking the rest of the API.
 
@@ -510,7 +510,24 @@ callbacks and `run_native_sma()`. See [native swap execution](SWAPS.md#native-ex
 
 ## Why Rust?
 
-The backtesting engine is written in Rust and compiled as a native Python extension via [PyO3](https://pyo3.rs). This means the event loop, broker simulation, and stats computation run at native speed while your strategy stays in plain Python.
+The engine runs the same event loop, broker, and stats code from Rust and from the
+Python extension built with [PyO3](https://pyo3.rs).
+
+For a Rust project, add the checkout as a Cargo dependency:
+
+```toml
+[dependencies]
+backtestingfx = { path = "../backtestingfx" }
+```
+
+Import `backtestingfx::engine::Engine` and implement
+`backtestingfx::strategy::Strategy`. The default Cargo build needs no Python
+installation. Run `cargo run --example simple_strategy` from this checkout
+for a complete example. For reference order and cost rules, use
+`Engine::with_reference_broker` with queued `ExecutionTiming` and
+`Broker::submit_reference_order`. Use `backtestingfx::optimise::run_signal_grid`
+to run native signal grids. Maturin enables the Python bindings when building
+the Python package.
 
 The [matched backtesting.py comparison](examples/benchmark.md) checks trades and
 full equity curves before timing both libraries. After bulk data ingestion,

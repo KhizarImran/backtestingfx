@@ -1,8 +1,8 @@
-use _backtestingfx::broker::Broker;
-use _backtestingfx::data::load_csv;
-use _backtestingfx::engine::Engine;
-use _backtestingfx::strategy::Strategy;
-use _backtestingfx::types::Bar;
+use backtestingfx::broker::Broker;
+use backtestingfx::data::load_csv;
+use backtestingfx::engine::Engine;
+use backtestingfx::strategy::Strategy;
+use backtestingfx::types::Bar;
 
 struct BuyEveryBar;
 

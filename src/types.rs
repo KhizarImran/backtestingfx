@@ -1,20 +1,15 @@
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
-#[pyclass(from_py_object)]
+#[cfg_attr(feature = "python", pyclass(from_py_object, get_all))]
 #[derive(Debug, Clone)]
 pub struct Bar {
     // Initialises the interface for the bar
-    #[pyo3(get)]
     pub timestamp: i64,
-    #[pyo3(get)]
     pub open: f64,
-    #[pyo3(get)]
     pub high: f64,
-    #[pyo3(get)]
     pub low: f64,
-    #[pyo3(get)]
     pub close: f64,
-    #[pyo3(get)]
     pub volume: f64,
 }
 
@@ -38,6 +33,7 @@ impl Bar {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl Bar {
     #[new]
@@ -46,29 +42,23 @@ impl Bar {
     }
 }
 
-#[pyclass(from_py_object)]
+#[cfg_attr(feature = "python", pyclass(from_py_object, get_all))]
 #[derive(Debug, Clone)]
 pub struct Position {
     // this is for the trading position
-    #[pyo3(get)]
     pub id: u64,
-    #[pyo3(get)]
+    pub entry_order_id: Option<u64>,
     pub entry_price: f64,
-    #[pyo3(get)]
     pub lot_size: f64,
-    #[pyo3(get)]
     pub is_long: bool,
-    #[pyo3(get)]
     pub entry_timestamp: i64,
-    #[pyo3(get)]
     pub stop_loss: Option<f64>,
-    #[pyo3(get)]
     pub take_profit: Option<f64>,
     /// Signed financing accrued on the remaining lots, already posted to cash.
-    #[pyo3(get)]
     pub swap: f64,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl Position {
     fn __repr__(&self) -> String {
@@ -82,43 +72,34 @@ impl Position {
     }
 }
 
-#[pyclass(from_py_object)]
+#[cfg_attr(feature = "python", pyclass(from_py_object, get_all))]
 #[derive(Debug, Clone)]
 pub struct Trade {
     // the actual trade
-    #[pyo3(get)]
+    pub position_id: u64,
+    pub entry_order_id: Option<u64>,
     pub entry_price: f64,
-    #[pyo3(get)]
     pub exit_price: f64,
-    #[pyo3(get)]
     pub lot_size: f64,
-    #[pyo3(get)]
     pub is_long: bool,
-    #[pyo3(get)]
     pub pnl: f64,
-    #[pyo3(get)]
+    pub commission: f64,
     pub entry_timestamp: i64,
-    #[pyo3(get)]
     pub exit_timestamp: i64,
+    pub stop_loss: Option<f64>,
+    pub take_profit: Option<f64>,
     /// Signed financing allocated to this close, included in net PnL.
-    #[pyo3(get)]
     pub swap: f64,
 }
 
 /// One signed account-currency financing posting for a position at rollover.
-#[pyclass(from_py_object)]
+#[cfg_attr(feature = "python", pyclass(from_py_object, get_all))]
 #[derive(Debug, Clone)]
 pub struct SwapCharge {
-    #[pyo3(get)]
     pub position_id: u64,
-    #[pyo3(get)]
     pub timestamp: i64,
-    #[pyo3(get)]
     pub lot_size: f64,
-    #[pyo3(get)]
     pub is_long: bool,
-    #[pyo3(get)]
     pub multiplier: f64,
-    #[pyo3(get)]
     pub amount: f64,
 }

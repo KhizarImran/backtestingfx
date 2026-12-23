@@ -13,11 +13,12 @@ readme = "README.md"
 
 [project.optional-dependencies]
 report = ["plotly>=5"]
+sambo = ["sambo[all]>=1.25.2,<2; python_version >= '3.10'"]
 test = ["backtesting==0.6.6"]
 
 [tool.maturin]
 module-name = "backtestingfx._backtestingfx"
-features = ["pyo3/extension-module"]
+features = ["python", "pyo3/extension-module"]
 
 [tool.maturin.generate-ci.github]
 trusted-publishing = true

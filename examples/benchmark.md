@@ -1,5 +1,48 @@
 # Matched comparison with backtesting.py
 
+Run `python examples/benchmark.py --compat` against installed release packages
+to compare `backtestingfx.compat` against backtesting.py 0.6.6. In this
+variant both libraries run the same strategy body through their public APIs,
+use zero costs, and compare the trade table, equity curve, and summary
+statistics after every timed pair. The timing includes setup, fills,
+callbacks, and result construction.
+
+Use `python examples/benchmark.py --brackets` for a higher-turnover workload:
+1,000-unit entries with SL/TP, a 0.01% entry spread, and a `$0.02 + 0.02%`
+commission per fill. It verifies the same outputs.
+
+Measured on Linux x86-64 with a Core i7-12700, CPython 3.14.10, Rust 1.100.1,
+pandas 3.1.2, and NumPy 2.5.5. The wheel was built from the compatibility changes
+on top of `ca906d4`. Times are median end-to-end milliseconds over five samples.
+
+| Workload | Bars | Matching trades | backtesting.py | backtestingfx.compat | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SMA market | 2,000 | 34 | 11.90 | 6.24 | 1.91× |
+| SMA market | 10,000 | 174 | 31.23 | 14.66 | 2.13× |
+| SMA market | 50,000 | 874 | 125.82 | 57.26 | 2.20× |
+| Market brackets | 2,000 | 250 | 17.67 | 6.96 | 2.54× |
+| Market brackets | 10,000 | 1,250 | 62.40 | 18.22 | 3.43× |
+| Market brackets | 50,000 | 6,250 | 284.46 | 77.50 | 3.67× |
+
+A later run, after live exit orders were added, measured 1.90–2.14× for SMA market
+orders and 2.38–3.18× for market brackets.
+
+### Optimization
+
+`python examples/benchmark_optimize.py` runs an SMA crossover over 10,000 bars and
+requires identical heatmaps. Medians of five pairs on the same 20-thread machine:
+
+| Search | backtesting.py | backtestingfx.compat | Speedup |
+| --- | ---: | ---: | ---: |
+| Grid, 48 runs | 678 ms | 471 ms | 1.44× |
+| Grid, 288 runs | 3,446 ms | 2,151 ms | 1.60× |
+| SAMBO, 60 tries | 2,325 ms | 1,712 ms | 1.36× |
+
+Both libraries fork worker processes for grids on Linux. On other platforms
+`backtestingfx.compat` runs grids sequentially; that case has not been compared.
+
+## Original FX comparison
+
 The timings below precede the issue #53 ingestion improvement. See the
 [ingestion benchmark](benchmark_ingestion.md) for current setup and total times
 using the same matched execution policy.

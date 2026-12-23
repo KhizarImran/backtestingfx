@@ -2,9 +2,12 @@
 
 use crate::types::Bar;
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
-use pyo3::buffer::{Element, PyBuffer, ReadOnlyCell};
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
+#[cfg(feature = "python")]
+use pyo3::{
+    buffer::{Element, PyBuffer, ReadOnlyCell},
+    exceptions::PyValueError,
+    prelude::*,
+};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
@@ -123,6 +126,7 @@ impl From<csv::Error> for DataError {
     }
 }
 
+#[cfg(feature = "python")]
 impl From<DataError> for PyErr {
     fn from(error: DataError) -> Self {
         PyValueError::new_err(error.to_string())
@@ -183,14 +187,17 @@ pub fn validate_bars(data: &[Bar]) -> Result<(), DataError> {
     Ok(())
 }
 
+#[cfg(feature = "python")]
 pub(crate) type BarColumns = (PyBuffer<i64>, [PyBuffer<f64>; 5]);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum InputValidation {
     StrictFx,
+    #[cfg(any(feature = "python", test))]
     ReferenceRows,
 }
 
+#[cfg(feature = "python")]
 impl InputValidation {
     pub(crate) fn parse(value: &str) -> PyResult<Self> {
         match value {
@@ -203,6 +210,7 @@ impl InputValidation {
     }
 }
 
+#[cfg(feature = "python")]
 fn column_slice<'a, T: Element>(
     py: Python<'a>,
     buffer: &'a PyBuffer<T>,
@@ -229,6 +237,7 @@ fn column_slice<'a, T: Element>(
         .ok_or_else(|| PyValueError::new_err("bar columns must be C-contiguous"))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "_bars_from_columns")]
 #[pyo3(signature = (columns, *, validation="fx"))]
 pub(crate) fn bars_from_columns(
@@ -239,6 +248,7 @@ pub(crate) fn bars_from_columns(
     bars_from_columns_with_policy(py, columns, InputValidation::parse(validation)?)
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn bars_from_columns_with_policy(
     py: Python<'_>,
     columns: BarColumns,

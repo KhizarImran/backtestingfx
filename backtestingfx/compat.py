@@ -2,7 +2,14 @@
 
 import itertools
 import math
-from dataclasses import dataclass
+import multiprocessing
+import os
+import sys
+import warnings
+from dataclasses import dataclass, field
+from functools import lru_cache
+from numbers import Number
+from weakref import WeakValueDictionary
 
 import numpy as np
 import pandas as pd
@@ -14,12 +21,239 @@ from backtestingfx.backtest import _Adapter, _ReferenceDataView, _StrategyColumn
 
 __all__ = ("Backtest", "Strategy", "Order", "Position", "Trade")
 
+_FULL_EQUITY = 1.0 - sys.float_info.epsilon
 
-@dataclass(frozen=True)
+
+_worker_function = None
+
+
+def _start_worker(function):
+    global _worker_function
+    _worker_function = function
+
+
+def _call_worker(item):
+    return _worker_function(item)
+
+
+def _parallel_map(function, items):
+    """Map in order over forked workers, since Python callbacks hold the GIL.
+
+    Fork passes the function and market data to workers without pickling, so locally
+    defined strategies work. Other platforms, and daemonic callers, run sequentially.
+    """
+    workers = 1
+    if sys.platform.startswith("linux") and not multiprocessing.current_process().daemon:
+        workers = min(len(os.sched_getaffinity(0)), len(items))
+    if workers < 2:
+        return [function(item) for item in items]
+    with multiprocessing.get_context("fork").Pool(workers, _start_worker, (function,)) as pool:
+        return pool.map(_call_worker, items, chunksize=math.ceil(len(items) / (workers * 4)))
+
+
+def _public_metrics(stats):
+    return stats.filter(regex="^[^_]")
+
+
+def _indicator_label(value):
+    if isinstance(value, (Number, str)):
+        return str(value)
+    if isinstance(value, pd.DataFrame):
+        return "df"
+    if callable(value):
+        name = getattr(value, "__name__", type(value).__name__).replace("<lambda>", "λ")
+    else:
+        name = str(getattr(value, "name", "") or "")
+    if name in ("Open", "High", "Low", "Close", "Volume"):
+        return name[0]
+    return name if len(name) <= 10 else name[:9] + "…"
+
+
+def _elapsed(end, start):
+    try:
+        return end - start
+    except TypeError:
+        # Reference input also permits nonnumeric labels; they have no duration.
+        return np.full(len(end), np.nan)
+
+
+def _trade_table(stats, strategy):
+    # Read native offsets directly to avoid wrapping each row's positional fields.
+    records = stats._native.trades
+    columns = ("Size", "EntryBar", "ExitBar", "EntryPrice", "ExitPrice", "SL", "TP",
+               "PnL", "Commission", "ReturnPct", "EntryTime", "ExitTime", "Duration", "Tag")
+    if not records:
+        return pd.DataFrame(columns=columns, dtype=float)
+
+    entry_bars = np.array([trade.entry_timestamp for trade in records], dtype=np.intp)
+    exit_bars = np.array([trade.exit_timestamp for trade in records], dtype=np.intp)
+    entry_time, exit_time = stats.index.take(entry_bars), stats.index.take(exit_bars)
+    sizes = np.array([int(trade.lot_size) * (1 if trade.is_long else -1) for trade in records])
+    entry_price = np.array([trade.entry_price for trade in records])
+    exit_price = np.array([trade.exit_price for trade in records])
+    commissions = np.array([trade.commission for trade in records])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        returns = np.sign(sizes) * (exit_price / entry_price - 1) - commissions / (abs(sizes) * entry_price)
+    trades = pd.DataFrame({
+        "Size": sizes, "EntryBar": entry_bars, "ExitBar": exit_bars,
+        "EntryPrice": entry_price, "ExitPrice": exit_price,
+        "SL": [trade.stop_loss for trade in records], "TP": [trade.take_profit for trade in records],
+        "PnL": [trade.pnl for trade in records], "Commission": commissions, "ReturnPct": returns,
+        "EntryTime": entry_time, "ExitTime": exit_time,
+        "Duration": _elapsed(exit_time, entry_time),
+        "Tag": [strategy._order_tags.get(trade.entry_order_id) for trade in records],
+    })
+    for indicator in strategy._indicators:
+        series = np.atleast_2d(np.asarray(indicator))
+        for number, values in enumerate(series):
+            suffix = f"_{number}" if len(series) > 1 else ""
+            trades[f"Entry_{indicator.name}{suffix}"] = values[entry_bars]
+            trades[f"Exit_{indicator.name}{suffix}"] = values[exit_bars]
+    return trades
+
+
+def _equity_table(equity, index):
+    with np.errstate(divide="ignore", invalid="ignore"):
+        drawdown = 1 - equity / np.maximum.accumulate(equity)
+    resets = np.union1d(np.flatnonzero(drawdown == 0), [len(index) - 1])
+    episodes = np.diff(resets) > 1
+    start, end = resets[:-1][episodes], resets[1:][episodes]
+    if len(end):
+        elapsed = _elapsed(index.take(end), index.take(start))
+        durations = pd.Series(elapsed, index=end).reindex(range(len(index))).array
+        average_peak = np.mean([np.max(drawdown[first:last + 1]) for first, last in zip(start, end)])
+    else:
+        # With no completed drawdown interval, 0.6.6 reports any terminal
+        # one-bar drawdown directly in both the duration and peak series.
+        durations = np.where(drawdown == 0, np.nan, drawdown)
+        average_peak = np.mean(durations[~np.isnan(durations)]) if np.any(~np.isnan(durations)) else np.nan
+    table = pd.DataFrame({"Equity": equity, "DrawdownPct": drawdown,
+                          "DrawdownDuration": durations}, index=index)
+    return table, average_peak
+
+
+def _geometric_return(returns):
+    growth = 1 + np.where(np.isnan(returns), 0.0, returns)
+    if not len(growth):
+        return np.nan
+    if np.any(growth <= 0):
+        return 0.0
+    return np.expm1(np.log(growth).mean())
+
+
+def _annualized_returns(equity, period, duration):
+    index = equity.index
+    if not isinstance(index, pd.DatetimeIndex):
+        return {"Return (Ann.) [%]": 0.0, "Volatility (Ann.) [%]": np.nan}, np.nan
+
+    calendar = {
+        7: (52, pd.offsets.Week(weekday=6)),
+        31: (12, pd.offsets.MonthEnd()),
+        365: (1, pd.offsets.YearEnd()),
+    }
+    weekdays = index.day_of_week
+    trading_days = 365 if np.mean(weekdays >= 5) > .6 * 2 / 7 else 252
+    periods, frequency = calendar.get(period.days, (trading_days, pd.offsets.Day()))
+    returns = equity.resample(frequency).last().dropna().pct_change().dropna()
+    growth = 1 + _geometric_return(returns.to_numpy())
+    with np.errstate(over="ignore", invalid="ignore"):
+        annual_growth = np.power(growth, periods)
+        volatility = np.sqrt(np.power(returns.var() + growth**2, periods) - annual_growth**2)
+    years = (duration.days + duration.seconds / 86400) / 365.25
+    cagr = (equity.iloc[-1] / equity.iloc[0])**(1 / years) - 1 if years else np.nan
+    downside = np.sqrt(periods * np.mean(returns.clip(upper=0).to_numpy() ** 2)) if len(returns) else np.nan
+    return {
+        "Return (Ann.) [%]": (annual_growth - 1) * 100,
+        "Volatility (Ann.) [%]": volatility * 100,
+        "CAGR [%]": cagr * 100,
+    }, downside
+
+
+def _results(stats, strategy):
+    trades = _trade_table(stats, strategy)
+    return _summarize(np.asarray(stats.equity_curve[1:]), stats.index,
+                      np.asarray(strategy.data.Close, dtype=float), trades, strategy)
+
+
+def _summarize(marks, index, close, trades, strategy, *, risk_free_rate=0.0, show_commission=True):
+    equity_table, average_drawdown = _equity_table(marks, index)
+    equity = equity_table["Equity"]
+    pnl, returns = trades["PnL"], trades["ReturnPct"]
+    win_rate = (pnl > 0).mean()
+    deviation = pnl.std()
+    sqn = math.sqrt(len(pnl)) * pnl.mean() / deviation if deviation > 0 else np.nan
+    duration = _elapsed(index[-1:], index[:1])[0]
+    commission = trades["Commission"].sum()
+    try:
+        period = pd.Series(index[-100:]).diff().median()
+    except TypeError:
+        period = np.nan
+
+    def round_duration(value):
+        if isinstance(value, pd.Timedelta) and isinstance(period, pd.Timedelta):
+            resolution = getattr(period, "resolution_string", None) or period.resolution
+            return value.ceil(resolution)
+        return value
+
+    # Difference of interval starts/ends counts bars covered by any closed trade.
+    coverage = np.zeros(len(index) + 1, dtype=np.intp)
+    np.add.at(coverage, trades["EntryBar"].to_numpy(dtype=np.intp), 1)
+    np.add.at(coverage, trades["ExitBar"].to_numpy(dtype=np.intp) + 1, -1)
+    exposure = np.mean(coverage[:-1].cumsum() > 0)
+    annual, downside = _annualized_returns(equity, period, duration)
+    start_price = close[strategy._warmup]
+    drawdown = equity_table["DrawdownPct"].max()
+    drawdown_durations = equity_table["DrawdownDuration"]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        buy_hold = (close[-1] - start_price) / start_price * 100
+        total_return = (marks[-1] - marks[0]) / marks[0] * 100
+        beta = np.nan
+        if len(marks) > 2:
+            covariance = np.cov(np.log(marks[1:] / marks[:-1]), np.log(close[1:] / close[:-1]))
+            beta = covariance[0, 1] / covariance[1, 1]
+        annual_return = annual["Return (Ann.) [%]"]
+        sortino = np.divide(annual_return / 100 - risk_free_rate, downside)
+        payoff = pnl[pnl > 0].mean() / -pnl[pnl < 0].mean()
+        kelly = win_rate - (1 - win_rate) / payoff
+    return pd.Series({
+        "Start": index[0], "End": index[-1], "Duration": duration,
+        "Exposure Time [%]": exposure * 100,
+        "Equity Final [$]": marks[-1], "Equity Peak [$]": equity.max(),
+        **({"Commissions [$]": commission} if show_commission and commission else {}),
+        "Return [%]": total_return, "Buy & Hold Return [%]": buy_hold,
+        **annual,
+        "Sharpe Ratio": (annual_return - risk_free_rate * 100) / (annual["Volatility (Ann.) [%]"] or np.nan),
+        "Sortino Ratio": sortino,
+        "Calmar Ratio": annual_return / (100 * drawdown or np.nan),
+        "Alpha [%]": total_return - beta * buy_hold - (1 - beta) * risk_free_rate * 100, "Beta": beta,
+        "Max. Drawdown [%]": -100 * drawdown, "Avg. Drawdown [%]": -100 * average_drawdown,
+        "Max. Drawdown Duration": round_duration(drawdown_durations.max()),
+        "Avg. Drawdown Duration": round_duration(drawdown_durations.mean()),
+        "# Trades": len(trades), "Win Rate [%]": win_rate * 100,
+        "Best Trade [%]": returns.max() * 100, "Worst Trade [%]": returns.min() * 100,
+        "Avg. Trade [%]": _geometric_return(returns.to_numpy()) * 100,
+        "Max. Trade Duration": round_duration(trades["Duration"].max()),
+        "Avg. Trade Duration": round_duration(trades["Duration"].mean()),
+        "Profit Factor": returns[returns > 0].sum() / (-returns[returns < 0].sum() or np.nan),
+        "Expectancy [%]": returns.mean() * 100, "SQN": sqn, "Kelly Criterion": kelly,
+        "_strategy": strategy, "_equity_curve": equity_table, "_trades": trades,
+    }, dtype=object)
+
+
+@dataclass(frozen=True, eq=False)
 class Order:
-    """A submitted market order. Live inspection and cancellation are tracked in #24."""
+    """A submitted entry, explicit close, or contingent exit order."""
 
-    size: int
+    size: float
+    limit: float = None
+    sl: float = None
+    tp: float = None
+    tag: object = None
+    _stop: float = field(default=None, repr=False)
+    _broker: object = field(default=None, repr=False)
+    _id: int = field(default=None, repr=False)
+    parent_trade: object = field(default=None, repr=False)
+    _contingent: bool = field(default=False, repr=False)
 
     @property
     def is_long(self):
@@ -29,17 +263,47 @@ class Order:
     def is_short(self):
         return self.size < 0
 
+    @property
+    def is_contingent(self):
+        if self._contingent:
+            if self._broker._reference_order_is_live(self._id) or self.parent_trade.exit_bar is not None:
+                return True
+            object.__setattr__(self, "_contingent", False)
+        return False
+
+    @property
+    def stop(self):
+        if self._broker is None or self.parent_trade is not None:
+            return self._stop
+        return self._broker._reference_order_stop(self._id)
+
+    def cancel(self):
+        if self._broker is None or not self._broker._cancel_reference_order(self._id):
+            raise ValueError("order is no longer pending")
+        object.__setattr__(self, "_contingent", False)
+
 
 class Trade:
-    """A view of a Rust trade open on the current bar."""
+    """An active or settled Rust trade."""
 
-    def __init__(self, strategy, record):
+    def __init__(self, strategy, record, *, closed=False):
         self._strategy = strategy
         self._record = record
+        self._closed = closed
+        self._id = record.position_id if closed else record.id
+
+    def _current(self):
+        if self._closed:
+            return self._record
+        broker = self._strategy._broker
+        record = broker._position_by_id(self._id)
+        if record is not None:
+            return record
+        return broker._closed_trade_by_id(self._id) or self._record
 
     @property
     def size(self):
-        return int(self._record.lot_size) * (1 if self.is_long else -1)
+        return int(self._current().lot_size) * (1 if self.is_long else -1)
 
     @property
     def is_long(self):
@@ -62,13 +326,72 @@ class Trade:
         return self._record.entry_time
 
     @property
+    def exit_bar(self):
+        return getattr(self._current(), "exit_timestamp", None) if not self._closed else self._record.exit_bar
+
+    @property
+    def exit_time(self):
+        bar = self.exit_bar
+        return self._strategy._snapshot.label(bar) if bar is not None else None
+
+    @property
+    def exit_price(self):
+        return getattr(self._current(), "exit_price", None)
+
+    @property
+    def tag(self):
+        return self._strategy._order_tags.get(self._record.entry_order_id)
+
+    @property
     def pl(self):
-        return self.size * (self._strategy.data.Close[-1] - self.entry_price)
+        record = self._current()
+        pnl = getattr(record, "pnl", None)
+        if pnl is not None:
+            return pnl
+        direction = 1 if self.is_long else -1
+        return direction * record.lot_size * (self._strategy.data.Close[-1] - self.entry_price)
+
+    @property
+    def pl_pct(self):
+        record = self._current()
+        price = getattr(record, "exit_price", None)
+        if price is None:
+            price = self._strategy.data.Close[-1]
+        gross = (1 if self.is_long else -1) * (price / self.entry_price - 1)
+        return gross - getattr(record, "commission", 0.0) / (record.lot_size * self.entry_price)
+
+    @property
+    def value(self):
+        price = self.exit_price
+        return abs(self.size) * (self._strategy.data.Close[-1] if price is None else price)
+
+    @property
+    def sl(self):
+        return self._current().stop_loss
+
+    @sl.setter
+    def sl(self, level):
+        self._set_exit(True, level)
+
+    @property
+    def tp(self):
+        return self._current().take_profit
+
+    @tp.setter
+    def tp(self, level):
+        self._set_exit(False, level)
+
+    def _set_exit(self, stop, level):
+        if not self._closed:
+            self._strategy._broker._set_reference_exit(self._id, stop, level)
+            if self._strategy._orders:
+                self._strategy._refresh_orders()
 
     def close(self, portion=1.):
         if not 0 < portion <= 1:
             raise ValueError("portion must be between zero (exclusive) and one")
-        self._strategy.close_partial(self._record.id, max(1, round(abs(self.size) * portion)))
+        if not self._closed:
+            self._strategy.close_partial(self._id, max(1, round(abs(self.size) * portion)))
 
 
 class Position:
@@ -78,11 +401,11 @@ class Position:
         self._strategy = strategy
 
     def __bool__(self):
-        return bool(self._strategy.trades)
+        return self.size != 0
 
     @property
     def size(self):
-        return sum(trade.size for trade in self._strategy.trades)
+        return int(self._strategy._broker._position_size)
 
     @property
     def is_long(self):
@@ -94,7 +417,12 @@ class Position:
 
     @property
     def pl(self):
-        return sum(trade.pl for trade in self._strategy.trades)
+        return self._strategy._broker._position_pl(self._strategy._bar.close)
+
+    @property
+    def pl_pct(self):
+        invested = self._strategy._broker._position_invested
+        return self.pl / invested * 100 if invested else 0.0
 
     def close(self, portion=1.):
         for trade in self._strategy.trades:
@@ -109,8 +437,13 @@ class Strategy(_FxStrategy):
         self._broker = broker
         self._data_view = data
         self._params = params
+        self._position = Position(self)
+        self._orders = {}
+        self._trade_handles = WeakValueDictionary()
+        self._order_tags = {}
+        self._indicators = []
+        self._warmup = 0
         self._visible_indicators = None
-        self._submission_side = None
         for name, value in params.items():
             if name.startswith("_") or not hasattr(self, name):
                 raise AttributeError(f"declare strategy parameter {name!r} as a class attribute")
@@ -118,48 +451,107 @@ class Strategy(_FxStrategy):
 
     @property
     def position(self):
-        return Position(self)
+        return self._position
 
     @property
     def trades(self):
-        return tuple(Trade(self, record) for record in self.positions)
+        return tuple(self._trade_handle(record) for record in self.positions)
+
+    def _trade_handle(self, record):
+        trade = self._trade_handles.get(record.id)
+        if trade is None:
+            trade = Trade(self, record)
+            self._trade_handles[record.id] = trade
+        return trade
+
+    @property
+    def closed_trades(self):
+        return tuple(Trade(self, self._snapshot.record(trade), closed=True)
+                     for trade in self._broker._closed_trades())
+
+    @property
+    def orders(self):
+        self._refresh_orders(expose=True)
+        return tuple(self._orders.values())
+
+    def _refresh_orders(self, *, expose=False):
+        live = {}
+        for order_id, size, limit, stop, parent_id, contingent in self._broker._reference_orders():
+            order = self._orders.get(order_id)
+            if order is None:
+                if not expose:
+                    continue
+                parent = None
+                if parent_id is not None:
+                    position = self._broker._position_by_id(parent_id)
+                    parent = self._trade_handle(self._snapshot.record(position))
+                order = Order(size, limit=limit, tag=parent.tag if parent else None, _stop=stop,
+                              _broker=self._broker, _id=order_id, parent_trade=parent, _contingent=contingent)
+            elif order.size != size:
+                # A partial fill resizes the original contingent order in place.
+                object.__setattr__(order, "size", size)
+            live[order_id] = order
+        for order_id in self._orders.keys() - live.keys():
+            order = self._orders[order_id]
+            if order._contingent and order.parent_trade.exit_bar is None:
+                object.__setattr__(order, "_contingent", False)
+        self._orders = live
 
     def I(self, func, *args, name=None, plot=True, overlay=None, color=None,
           scatter=False, **kwargs):
         """Register a numeric indicator computed over the full input in init()."""
         if self._visible_indicators is not None:
             raise RuntimeError("register indicators in Strategy.init()")
-        values = np.asarray(func(*args, **kwargs), dtype=float)
-        if values.ndim == 2 and values.shape[0] > values.shape[1]:
+        values = func(*args, **kwargs)
+        if isinstance(values, pd.DataFrame):
+            values = values.to_numpy().T
+        values = np.asarray(values, dtype=float)
+        if values.ndim == 2 and values.shape[0] == len(self.data):
             values = values.T
         if values.ndim not in (1, 2) or not values.size or values.shape[-1] != len(self.data):
             raise ValueError("indicator must return one value per bar for each series")
         indicator = values.view(_Indicator)
-        indicator.name = name if name is not None else getattr(func, "__name__", None)
+        labels = tuple(map(_indicator_label, args))
+        keywords = {key: _indicator_label(value) for key, value in kwargs.items()}
+        if name is None:
+            parameters = ",".join(filter(None, (*labels, *keywords.values())))
+            function = _indicator_label(func)
+            name = f"{function}({parameters})" if parameters else function
+        elif isinstance(name, str):
+            name = name.format(*labels, **keywords)
+        else:
+            name = [label.format(*labels, **keywords) for label in name]
+            if len(name) != np.atleast_2d(values).shape[0]:
+                raise ValueError("indicator names must match the number of series")
+        indicator.name = name
         indicator._index = self.data.index
         indicator.scatter = scatter
+        if overlay is None:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                price_ratio = values / self.data.Close
+            overlay = ((.6 < price_ratio) & (price_ratio < 1.4)).mean() > .6
+        indicator.overlay = overlay
+        self._indicators.append(indicator)
         return indicator
 
-    def buy(self, *, size=.9999, limit=None, stop=None, sl=None, tp=None, tag=None):
-        return self._market_order(super().buy, 1, size, limit, stop, sl, tp, tag)
+    def buy(self, *, size=_FULL_EQUITY, limit=None, stop=None, sl=None, tp=None, tag=None):
+        return self._submit_order(1, size, limit, stop, sl, tp, tag)
 
-    def sell(self, *, size=.9999, limit=None, stop=None, sl=None, tp=None, tag=None):
-        return self._market_order(super().sell, -1, size, limit, stop, sl, tp, tag)
+    def sell(self, *, size=_FULL_EQUITY, limit=None, stop=None, sl=None, tp=None, tag=None):
+        return self._submit_order(-1, size, limit, stop, sl, tp, tag)
 
-    def _market_order(self, submit, side, size, limit, stop, sl, tp, tag):
-        if any(value is not None for value in (limit, stop, sl, tp, tag)):
-            raise NotImplementedError("limit, stop, SL, TP, and tags are tracked in #24 and #25")
+    def _submit_order(self, side, size, limit, stop, sl, tp, tag):
         if isinstance(size, (bool, np.bool_)) or not math.isfinite(size) or size <= 0:
             raise ValueError("size must be a positive number")
-        if size < 1:
-            raise NotImplementedError("fractional buying-power sizing is tracked in #62")
-        if int(size) != size:
-            raise ValueError("unit size must be a whole number")
-        if self._submission_side == -side or self.position.size * side < 0:
-            raise NotImplementedError("opposing orders and FIFO netting are tracked in #64")
-        submit(size)
-        self._submission_side = side
-        return Order(side * int(size))
+        if size >= 1 and int(size) != size:
+            raise ValueError("size must be a fraction of buying power or a whole number of units")
+        signed_size = side * float(size)
+        order_id = self._broker._submit_reference_order(self._bar.close, signed_size, limit, stop, sl, tp)
+        order = Order(signed_size, limit, sl, tp, tag, stop, self._broker, order_id)
+        if tag is not None:
+            self._order_tags[order_id] = tag
+        self._orders[order_id] = order
+        return order
 
     def execution_warmup(self):
         self._visible_indicators = {
@@ -169,13 +561,12 @@ class Strategy(_FxStrategy):
             np.argmax(~np.isnan(np.atleast_2d(value)), axis=1).max()
             for value in self._visible_indicators.values() if not value.scatter
         )
-        return max(first_valid, default=0)
+        self._warmup = max(first_valid, default=0)
+        return self._warmup
 
 
 class _Indicator(_StrategyColumn):
-    def __array_finalize__(self, source):
-        super().__array_finalize__(source)
-        self.scatter = getattr(source, "scatter", False)
+    scatter = overlay = False
 
 
 class _CompatDataView(_ReferenceDataView):
@@ -191,10 +582,19 @@ class _CompatAdapter(_Adapter):
     def next(self, bar, broker):
         self._advance(bar, broker)
         strategy = self._strategy
-        strategy._submission_side = None
+        if strategy._orders:
+            strategy._refresh_orders()
         for name, values in strategy._visible_indicators.items():
             setattr(strategy, name, values[..., :len(strategy.data)])
         strategy.next()
+
+
+class _GridParameters(dict):
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError as error:
+            raise AttributeError(name) from error
 
 
 class Backtest:
@@ -205,62 +605,190 @@ class Backtest:
                  exclusive_orders=False, finalize_trades=False):
         if not isinstance(strategy, type) or not issubclass(strategy, Strategy):
             raise TypeError("strategy must be a backtestingfx.compat.Strategy subclass")
-        for name, value, default, issue in (
-            ("spread", spread, 0., 63), ("commission", commission, 0., 63),
-            ("margin", margin, 1., 65), ("hedging", hedging, False, 64),
-            ("exclusive_orders", exclusive_orders, False, 64),
-        ):
-            if value != default:
-                raise NotImplementedError(f"{name} compatibility is tracked in #{issue}")
-        for name, flag in (("trade_on_close", trade_on_close), ("finalize_trades", finalize_trades)):
+        if not isinstance(spread, Number) or not abs(spread) < 1:
+            raise ValueError("spread must be a finite relative entry spread with magnitude below one")
+        callback = commission if callable(commission) else None
+        if callback is not None:
+            commission = (0.0, 0.0)
+        elif isinstance(commission, Number):
+            commission = (0.0, commission)
+        if not isinstance(commission, tuple) or len(commission) != 2:
+            raise TypeError("commission must be a relative rate, (fixed, relative) tuple, or callable")
+        fixed, relative = commission
+        if not math.isfinite(fixed) or fixed < 0 or not -.1 <= relative < .1:
+            raise ValueError("commission requires a nonnegative fixed fee and a relative rate in [-.1, .1)")
+        for name, flag in (("trade_on_close", trade_on_close), ("finalize_trades", finalize_trades),
+                           ("hedging", hedging), ("exclusive_orders", exclusive_orders)):
             if not isinstance(flag, bool):
                 raise TypeError(f"{name} must be a bool")
-        if trade_on_close:
-            raise NotImplementedError("trade_on_close with contingent exits is tracked in #24")
+        if not 0 < margin <= 1 or not math.isfinite(1 / margin):
+            raise ValueError("margin must be greater than zero and at most one with finite leverage")
         self._engine = _FxBacktest(
             data, cash=cash, contract_size=1, data_mode="reference",
             trade_on_close=trade_on_close, finalize_trades=finalize_trades,
         )
+        self._engine._reference_broker = (float(margin), float(spread), (float(fixed), float(relative)),
+                                          hedging, exclusive_orders, callback)
         self._strategy = strategy
 
     def run(self, **kwargs):
         strategy = self._strategy(None, None, kwargs)
         stats = self._engine._run_strategy(lambda: strategy, _CompatAdapter)
+        for rejection in stats.order_rejections:
+            warnings.warn(f"time={rejection.bar}: Broker canceled the order due to insufficient margin.",
+                          UserWarning, stacklevel=2)
+        for bar in stats.ambiguous_brackets:
+            warnings.warn(
+                f"({stats.index[bar]}) A contingent SL/TP order could execute in the same bar "
+                "as its parent stop/limit order. Its intrabar order is ambiguous, so the "
+                "contingent exit waits for a matching bar.",
+                UserWarning, stacklevel=2,
+            )
         for name, values in strategy._visible_indicators.items():
             setattr(strategy, name, values)
-        pnl = pd.Series([trade.pnl for trade in stats.trades], dtype=float)
-        deviation = pnl.std()
-        sqn = math.sqrt(len(pnl)) * pnl.mean() / deviation if deviation > 0 else np.nan
-        return pd.Series({
-            "Equity Final [$]": stats.final_equity,
-            "Return [%]": stats.total_return_pct,
-            "# Trades": stats.num_trades,
-            "SQN": sqn,
-            "_strategy": strategy,
-        }, dtype=object)
+        if strategy._orders:
+            strategy._refresh_orders()
+        return _results(stats, strategy)
 
     def optimize(self, *, maximize="SQN", method="grid", max_tries=None,
                  constraint=None, return_heatmap=False, return_optimization=False,
                  random_state=None, **kwargs):
-        if (method != "grid" or max_tries is not None or constraint is not None
-                or return_heatmap or return_optimization or random_state is not None):
-            raise NotImplementedError("advanced optimization is tracked in #28")
-        if maximize not in ("SQN", "Equity Final [$]", "Return [%]", "# Trades"):
-            raise ValueError(f"unsupported optimization objective {maximize!r}")
+        if method == "skopt":
+            warnings.warn("method='skopt' is deprecated; use method='sambo'.",
+                          DeprecationWarning, stacklevel=2)
+            method = "sambo"
+        if method not in ("grid", "sambo"):
+            raise ValueError(f"method must be 'grid' or 'sambo', got {method!r}")
+        if return_optimization and method != "sambo":
+            raise ValueError("return_optimization=True requires method='sambo'")
+        if not isinstance(maximize, str) and not callable(maximize):
+            raise TypeError("maximize must be a result key or a callable")
+        if constraint is not None and not callable(constraint):
+            raise TypeError("constraint must be callable")
+        if max_tries is not None and (not math.isfinite(max_tries) or max_tries <= 0):
+            raise ValueError("max_tries must be positive")
         if not kwargs:
             raise ValueError("optimize requires at least one parameter")
-        names = list(kwargs)
-        ranges = (value if pd.api.types.is_list_like(value) else (value,)
-                  for value in kwargs.values())
-        first = best = None
-        best_score = -np.inf
-        for values in itertools.product(*ranges):
-            result = self.run(**dict(zip(names, values)))
-            if first is None:
-                first = result
-            if result["# Trades"] and result[maximize] > best_score:
-                best = result
-                best_score = result[maximize]
-        if first is None:
+        ranges = {name: tuple(value) if pd.api.types.is_list_like(value) else (value,)
+                  for name, value in kwargs.items()}
+        if any(not values for values in ranges.values()):
             raise ValueError("optimization parameter ranges must be nonempty")
-        return first if best is None else best
+
+        def admissible():
+            for values in itertools.product(*ranges.values()):
+                params = _GridParameters(zip(ranges, values))
+                if constraint is None or constraint(params):
+                    yield values, params
+
+        def grid_size():
+            size = math.prod(map(len, ranges.values()))
+            if constraint is not None and size < 10_000:
+                return sum(1 for _ in admissible())
+            return size
+
+        if method == "sambo":
+            if max_tries is None:
+                budget = 200
+            elif max_tries <= 1:
+                budget = max(1, int(max_tries * grid_size()))
+            else:
+                if int(max_tries) != max_tries:
+                    raise ValueError("SAMBO max_tries must be a fraction or a whole number")
+                budget = int(max_tries)
+            return self._optimize_sambo(
+                ranges, maximize, constraint, budget=budget, random_state=random_state,
+                return_heatmap=return_heatmap, return_optimization=return_optimization,
+            )
+
+        fraction = 1.0
+        if max_tries is not None:
+            if max_tries <= 1:
+                fraction = max_tries
+            else:
+                size = grid_size()
+                fraction = max_tries / size if size else 0.0
+        random = np.random.default_rng(random_state).random
+
+        combinations = [params for _, params in admissible()
+                        if fraction >= 1 or random() <= fraction]
+        if not combinations:
+            raise ValueError("No admissible parameter combinations to test")
+
+        def evaluate(params):
+            stats = self.run(**params)
+            return _public_metrics(stats) if stats["# Trades"] else None
+
+        def score(stats):
+            if stats is None:
+                return np.nan
+            if not isinstance(maximize, str):
+                return maximize(stats)
+            if maximize not in stats.index:
+                raise ValueError(f"unsupported optimization objective {maximize!r}")
+            return stats[maximize]
+
+        # Score in this process so a stateful objective sees every result in order.
+        index = pd.MultiIndex.from_tuples([tuple(params.values()) for params in combinations],
+                                          names=list(ranges))
+        heatmap = pd.Series([score(stats) for stats in _parallel_map(evaluate, combinations)],
+                            index=index, name=maximize if isinstance(maximize, str) else None,
+                            dtype=float)
+        best = 0 if heatmap.isna().all() else int(np.nanargmax(heatmap.to_numpy()))
+        result = self.run(**combinations[best])
+        if isinstance(maximize, str) and maximize not in result.index:
+            raise ValueError(f"unsupported optimization objective {maximize!r}")
+        return (result, heatmap) if return_heatmap else result
+
+    def _optimize_sambo(self, ranges, maximize, constraint, *, budget, random_state,
+                        return_heatmap, return_optimization):
+        if sys.version_info < (3, 10):
+            raise ImportError("method='sambo' requires Python 3.10 or newer")
+        try:
+            from sambo import minimize
+        except ImportError as error:
+            raise ImportError("method='sambo' requires the SAMBO extra: pip install 'backtestingfx[sambo]'") from error
+
+        bounds = []
+        for values in ranges.values():
+            array = np.asarray(values)
+            kind = array.dtype.kind
+            if kind in "mM":
+                array = array.astype(np.int64)
+                kind = "i"
+            if kind in "iu":
+                # SAMBO uses an exclusive upper bound for integer dimensions.
+                bounds.append((int(array.min()), int(array.max()) + 1))
+            elif kind == "f":
+                bounds.append((float(array.min()), float(array.max())))
+            else:
+                bounds.append(array.tolist())
+
+        @lru_cache()
+        def evaluate(values):
+            stats = self.run(**dict(zip(ranges, values)))
+            if isinstance(maximize, str):
+                if maximize not in stats.index:
+                    raise ValueError(f"unsupported optimization objective {maximize!r}")
+                score = stats[maximize]
+            else:
+                score = maximize(stats)
+            # The reference gives undefined scores (e.g. SQN with no trades) zero weight.
+            return 0.0 if pd.isna(score) else -score
+
+        def admissible(values):
+            return constraint is None or constraint(_GridParameters(zip(ranges, values)))
+
+        optimum = minimize(
+            fun=lambda values: evaluate(tuple(values)), bounds=bounds, constraints=admissible,
+            max_iter=budget, method="sceua", rng=random_state,
+        )
+        stats = self.run(**dict(zip(ranges, optimum.x)))
+        output = [stats]
+        if return_heatmap:
+            scores = dict(zip(map(tuple, optimum.xv), -optimum.funv))
+            index = pd.MultiIndex.from_tuples(list(scores), names=list(ranges))
+            name = maximize if isinstance(maximize, str) else None
+            output.append(pd.Series(list(scores.values()), index=index, name=name).sort_index())
+        if return_optimization:
+            output.append(optimum)
+        return tuple(output) if len(output) > 1 else stats

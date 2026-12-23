@@ -1,7 +1,7 @@
 //! Run with `cargo run --release --example benchmark_sl_tp`.
 //! Position setup is excluded; each repetition uses a fresh broker.
-use _backtestingfx::broker::Broker;
-use _backtestingfx::types::Bar;
+use backtestingfx::broker::Broker;
+use backtestingfx::types::Bar;
 use std::hint::black_box;
 use std::time::Instant;
 

@@ -1,49 +1,34 @@
 use crate::broker::Broker;
 use crate::margin::{Liquidation, MarginConfig, OrderRejection, RiskState};
 use crate::types::{Position, SwapCharge, Trade};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
-#[pyclass]
-pub struct Stats {
-    #[pyo3(get)]
-    pub initial_cash: f64,
-    #[pyo3(get)]
-    pub final_cash: f64,
-    #[pyo3(get)]
-    pub final_equity: f64,
-    #[pyo3(get)]
-    pub open_positions: Vec<Position>,
-    #[pyo3(get)]
-    pub total_return_pct: f64,
-    #[pyo3(get)]
-    pub num_trades: usize,
-    #[pyo3(get)]
-    pub num_wins: usize,
-    #[pyo3(get)]
-    pub win_rate_pct: f64,
-    #[pyo3(get)]
-    pub avg_pnl: f64,
-    #[pyo3(get)]
-    pub best_trade: f64,
-    #[pyo3(get)]
-    pub worst_trade: f64,
-    #[pyo3(get)]
-    pub profit_factor: f64,
-    #[pyo3(get)]
-    pub max_drawdown_pct: f64,
-    #[pyo3(get)]
-    pub sharpe_ratio: f64,
-    #[pyo3(get)]
-    pub equity_curve: Vec<f64>,
-    #[pyo3(get)]
-    pub trades: Vec<Trade>,
-    #[pyo3(get)]
-    pub total_swap: f64,
-    #[pyo3(get)]
-    pub swap_charges: Vec<SwapCharge>,
-    #[pyo3(get)]
-    pub order_rejections: Vec<OrderRejection>,
-    risk: RiskState,
+python_fields! {
+    #[pyclass]
+    pub struct Stats {
+        pub initial_cash: f64 => pyo3(get),
+        pub final_cash: f64 => pyo3(get),
+        pub final_equity: f64 => pyo3(get),
+        pub open_positions: Vec<Position> => pyo3(get),
+        pub total_return_pct: f64 => pyo3(get),
+        pub num_trades: usize => pyo3(get),
+        pub num_wins: usize => pyo3(get),
+        pub win_rate_pct: f64 => pyo3(get),
+        pub avg_pnl: f64 => pyo3(get),
+        pub best_trade: f64 => pyo3(get),
+        pub worst_trade: f64 => pyo3(get),
+        pub profit_factor: f64 => pyo3(get),
+        pub max_drawdown_pct: f64 => pyo3(get),
+        pub sharpe_ratio: f64 => pyo3(get),
+        pub equity_curve: Vec<f64> => pyo3(get),
+        pub trades: Vec<Trade> => pyo3(get),
+        pub total_swap: f64 => pyo3(get),
+        pub swap_charges: Vec<SwapCharge> => pyo3(get),
+        pub order_rejections: Vec<OrderRejection> => pyo3(get),
+        pub ambiguous_brackets: Vec<i64> => pyo3(get),
+        risk: RiskState,
+    }
 }
 
 fn sharpe_ratio(equity_curve: &[f64]) -> f64 {
@@ -80,21 +65,36 @@ fn max_drawdown(equity_curve: &[f64]) -> f64 {
     max_dd
 }
 
-#[pymethods]
 impl Stats {
-    #[getter]
     pub fn margin(&self) -> Option<MarginConfig> {
         self.risk.config()
     }
 
-    #[getter]
     pub fn account_status(&self) -> &'static str {
         self.risk.status()
     }
 
-    #[getter]
     pub fn liquidation(&self) -> Option<Liquidation> {
         self.risk.liquidation().cloned()
+    }
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl Stats {
+    #[getter(margin)]
+    fn py_margin(&self) -> Option<MarginConfig> {
+        self.margin()
+    }
+
+    #[getter(account_status)]
+    fn py_account_status(&self) -> &'static str {
+        self.account_status()
+    }
+
+    #[getter(liquidation)]
+    fn py_liquidation(&self) -> Option<Liquidation> {
+        self.liquidation()
     }
 
     fn __repr__(&self) -> String {
@@ -182,6 +182,7 @@ impl Stats {
             total_swap: broker.total_swap,
             swap_charges: broker.swap_charges.clone(),
             order_rejections: broker.order_rejections.clone(),
+            ambiguous_brackets: broker.ambiguous_brackets.clone(),
             risk: broker.risk.clone(),
         }
     }

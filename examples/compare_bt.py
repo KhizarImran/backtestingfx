@@ -11,7 +11,7 @@ import time
 import numpy as np
 import pandas as pd
 from backtesting import Backtest as BtBacktest, Strategy as BtStrategy
-from backtestingfx import Backtest, Strategy
+from backtestingfx import Backtest, Strategy, compat
 
 
 CONTRACT_SIZE = 100_000.0
@@ -151,6 +151,71 @@ class Comparison:
                                    rtol=0, atol=1e-8)
         np.testing.assert_allclose(actual.final_cash - CASH, sum(t.pnl for t in fx_trades),
                                    rtol=0, atol=1e-8)
+
+
+class CompatibilityComparison(Comparison):
+    """Run the same strategy body through both libraries' queued market APIs."""
+
+    def __init__(self, data, *, brackets=False):
+        super().__init__(data)
+        self.options = {"cash": CASH}
+        if brackets:
+            self.options.update(spread=.0001, commission=(.02, .0002))
+        comparison = self
+        last_bar = len(data) - 1
+
+        class SmaCross:
+            def init(self):
+                comparison.clocks[self.timing_key] = time.perf_counter_ns()
+
+            def next(self):
+                index = len(self.data) - 1
+                if index >= last_bar - 1:
+                    if index == last_bar - 1 and self.position:
+                        self.position.close()
+                    return
+                decision = comparison.decisions[index]
+                if decision > 0 and not self.position:
+                    self.buy(size=comparison.units)
+                elif decision < 0 and self.position:
+                    self.position.close()
+
+        class ReferenceSmaCross(SmaCross, BtStrategy):
+            timing_key = "backtesting.py"
+
+        class CompatSmaCross(SmaCross, compat.Strategy):
+            timing_key = "backtestingfx"
+
+        class Brackets(SmaCross):
+            def next(self):
+                index = len(self.data) - 1
+                if index >= last_bar - 1 or index % 8 == 5:
+                    if index < last_bar and self.position:
+                        self.position.close()
+                elif index % 8 == 1 and not self.position:
+                    price = self.data.Close[-1]
+                    self.buy(size=comparison.units, sl=price - .0025, tp=price + .0035)
+
+        class ReferenceBrackets(Brackets, BtStrategy):
+            timing_key = "backtesting.py"
+
+        class CompatBrackets(Brackets, compat.Strategy):
+            timing_key = "backtestingfx"
+
+        self.bt_strategy = ReferenceBrackets if brackets else ReferenceSmaCross
+        self.fx_strategy = CompatBrackets if brackets else CompatSmaCross
+
+    def new_bt(self):
+        return BtBacktest(self.bt_data, self.bt_strategy, **self.options)
+
+    def new_fx(self):
+        return compat.Backtest(self.bt_data, self.fx_strategy, **self.options)
+
+    def verify(self, reference, actual):
+        for key in ("_trades", "_equity_curve"):
+            pd.testing.assert_frame_equal(reference[key], actual[key], rtol=0, atol=1e-8)
+        pd.testing.assert_series_equal(reference.iloc[:-3], actual.iloc[:-3],
+                                       check_series_type=False, rtol=0, atol=1e-8)
 
 
 def main():

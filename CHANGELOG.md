@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- The Cargo crate builds without Python. Native code imports `backtestingfx`
+  instead of `_backtestingfx`; the Python wheel keeps its existing imports.
+- `backtestingfx.compat` supports buying-power sizing, leverage, FIFO netting,
+  hedging, exclusive orders, entry spread, and numeric or callable commissions.
+- Added pending market, limit, stop and stop-limit orders, cancellation of
+  live entry and exit orders, adjustable trade stops and targets, and trade tags.
+- Added reference-style trade and equity tables, summary statistics, and
+  grid optimization with constraints, sampled search, and heatmaps.
+- Added SAMBO (SCE-UA) optimization through the `sambo` extra.
+- Added Python strategy helpers, fractional-asset and multi-dataset backtests,
+  and a native Rust signal-grid API.
+
 ## [0.3.0] - 2026-11-19
 
 ### Added
