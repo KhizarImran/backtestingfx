@@ -41,6 +41,31 @@ requires identical heatmaps. Medians of five pairs on the same 20-thread machine
 Both libraries fork worker processes for grids on Linux. On other platforms
 `backtestingfx.compat` runs grids sequentially; that case has not been compared.
 
+### Other libraries
+
+`python examples/benchmark_libraries.py docs/images` measures four libraries and draws the
+README charts. Medians on a Core i7-12700 with CPython 3.12, after one untimed warmup
+(five samples per single run, three per grid):
+
+| Workload | backtestingfx | backtesting.py | backtrader | vectorbt |
+| --- | ---: | ---: | ---: | ---: |
+| One backtest, 2,000 bars | 1.2 ms | 12.5 ms | 69.1 ms | 5.7 ms |
+| One backtest, 10,000 bars | 4.1 ms | 31.1 ms | 336.5 ms | 13.8 ms |
+| One backtest, 50,000 bars | 18.9 ms | 123.9 ms | 1,678.1 ms | 57.1 ms |
+| One backtest, 200,000 bars | 77.0 ms | 475.5 ms | 7,003.4 ms | 240.9 ms |
+| 288-run grid, 10,000 bars | 157.8 ms | 2,248.8 ms | 23,131.5 ms | 554.0 ms |
+
+Versions: backtesting.py 0.6.6, backtrader 1.9.78.123, vectorbt 1.2.2, pandas 3.1.2, NumPy 2.5.5.
+
+- One long-only SMA crossover: 1,000 units, next-open fills, no costs, $10,000 cash.
+  Final equity must agree within 1e-6 for every run and every grid combination.
+- Timings include indicators, simulation, and each library's default result. Libraries
+  compute different statistics by default; backtrader's default observers are turned off.
+- vectorbt's compilation happens in the warmup, so its first run is slower than shown.
+- backtestingfx and vectorbt receive the grid as signal arrays. backtesting.py and backtrader
+  run a strategy per combination across worker processes, which includes process startup.
+- This is one simple strategy. Work done in Python callbacks narrows the gap.
+
 ## Original FX comparison
 
 The timings below precede the issue #53 ingestion improvement. See the

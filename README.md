@@ -1,60 +1,81 @@
 # backtestingfx
 
 [![PyPI](https://img.shields.io/pypi/v/backtestingfx)](https://pypi.org/project/backtestingfx/)
+[![CI](https://github.com/KhizarImran/backtestingfx/actions/workflows/ci.yml/badge.svg)](https://github.com/KhizarImran/backtestingfx/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-A Rust backtesting engine for FX, usable from Rust and Python.
+**A Rust backtesting engine for Python and Rust.** Run
+[backtesting.py](https://kernc.github.io/backtesting.py/) strategies faster by changing
+an import, or use the FX API for lots, swaps, leverage, and currency conversion.
 
-Inspired by [backtesting.py](https://kernc.github.io/backtesting.py/) but built specifically for forex — lot sizes, pip-based PnL, stop loss, take profit, and realistic account currency conversion.
+![Time for one backtest and for a 288-run parameter grid in four libraries](https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/docs/images/speed.png)
 
-This README describes `main`, including changes listed as
-[Unreleased](CHANGELOG.md). See [Installation](#installation) to build the
-current checkout; an installed release can have fewer features.
+![Time for one backtest from 2,000 to 200,000 bars in four libraries](https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/docs/images/scaling.png)
 
-For backtesting.py-style DataFrame and index handling, use
-`Backtest(..., data_mode="reference")`. This preserves RangeIndex periods,
-duplicate labels, nanosecond timestamps, and timezones. See
-[reference input](REFERENCE_INPUT.md) for the supported API and remaining
-compatibility work. FX orders and sizing still apply in this mode.
+The same SMA crossover on EURUSD hourly bars, on a 20-thread Core i7-12700. Every library
+reached the same final equity before its time counted. These runs use the FX API. Unmodified
+backtesting.py strategies run through `backtestingfx.compat` gain less: 1.9–3.2× on single
+runs and 1.2–1.6× on grids. [Method, versions, and all results](examples/benchmark.md).
 
-```
-pip install backtestingfx
-```
+- **Drop-in strategies.** Market, limit, stop, and bracket orders, netting or hedging,
+  commissions, and matching statistics and trade tables. [What is covered](COMPATIBILITY.md#strategy-compatibility).
+- **Built for FX.** Lot sizing, bid-ask spread, [overnight swaps](SWAPS.md),
+  [margin and stop-outs](MARGINS.md), and quote-to-account conversion.
+- **Fast parameter search.** Vectorized signal grids run on Rust threads. Strategy classes
+  support grid search and [SAMBO](#optimization).
+- **Two languages, one engine.** A Python package and a [Rust crate](#use-from-rust) that needs no Python.
 
 ## Quick Start
 
-From the repository root, use the bundled EURUSD sample:
+Already have a backtesting.py strategy? Change the import and keep the class body:
+
+```python
+import pandas as pd
+from backtestingfx.compat import Backtest, Strategy
+from backtestingfx.lib import crossover
+
+def sma(values, window):
+    return pd.Series(values).rolling(window).mean()
+
+class SmaCross(Strategy):
+    fast = 10
+    slow = 50
+
+    def init(self):
+        self.fast_sma = self.I(sma, self.data.Close, self.fast)
+        self.slow_sma = self.I(sma, self.data.Close, self.slow)
+
+    def next(self):
+        if crossover(self.fast_sma, self.slow_sma):
+            self.buy(size=1000)
+        elif crossover(self.slow_sma, self.fast_sma):
+            self.position.close()
+
+df = pd.read_csv("data/EURUSD_1H.csv", index_col="timestamp", parse_dates=True)
+df = df.rename(columns=str.capitalize)
+
+bt = Backtest(df, SmaCross, cash=10_000, commission=.0002)
+stats = bt.run()
+best = bt.optimize(fast=range(5, 30, 5), slow=range(40, 100, 10), maximize="Return [%]")
+```
+
+For FX accounts, use the top-level API, which sizes orders in lots:
 
 ```python
 import pandas as pd
 from backtestingfx import Backtest, Strategy
 
-class MyCrossStrategy(Strategy):
+class Breakout(Strategy):
     def next(self):
-        self.close_all()
-        self.buy(lot_size=0.1)
+        if self.index < 24 or self.has_positions:
+            return
+        price = self.data[-1].close
+        if price > max(bar.high for bar in self.data[-25:-1]):
+            self.buy(lot_size=0.1, stop_loss=price - .0030, take_profit=price + .0060)
 
 df = pd.read_csv("data/EURUSD_1H.csv")
-
-bt = Backtest(df, MyCrossStrategy, cash=10000.0, spread=0.0001)
-stats = bt.run()
-
-print(stats)
-```
-
-```
---- Backtest Results ---
-Initial Cash:   10000.00
-Final Cash:     7669.90
-Total Return:   -23.30%
-Trades:         2000
-Win Rate:       39.8%
-Avg PnL:        -1.16505
-Best Trade:     33.10000
-Worst Trade:    -50.50000
-Profit Factor:  0.62
-Max Drawdown:   23.38%
-Swap Cash Flow: 0.00
-Sharpe Ratio:   -0.1652 (unannualized)
+bt = Backtest(df, Breakout, cash=10_000, spread=0.0001, commission=7)
+print(bt.run())
 ```
 
 ### Interactive HTML report
@@ -66,8 +87,7 @@ pip install "backtestingfx[report]"
 ```
 
 ```python
-bt = Backtest(df, MyCrossStrategy, cash=10000.0, spread=0.0001)
-stats = bt.run()
+bt.run()
 bt.plot("strategy-report.html")
 ```
 
@@ -82,7 +102,9 @@ so the report works offline without a server.
 pip install backtestingfx
 ```
 
-Requires Python 3.9+.
+Requires Python 3.9+. The latest release is 0.3.0. The `backtestingfx.compat` and
+`backtestingfx.lib` modules and the standalone Rust crate are newer and
+[unreleased](CHANGELOG.md), so install from source to use them.
 
 To use the current source, clone this repository and install from its root:
 
@@ -102,6 +124,10 @@ Use the opt-in `backtestingfx.compat` namespace to run a market strategy with
 whole-unit or buying-power sizing on the Rust engine. The compatibility target is backtesting.py
 0.6.6. See the [API reference and coverage matrix](COMPATIBILITY.md#strategy-compatibility)
 for supported methods and the issues tracking the rest of the API.
+
+For backtesting.py-style DataFrame and index handling with FX orders, use
+`Backtest(..., data_mode="reference")`. This preserves RangeIndex periods, duplicate
+labels, nanosecond timestamps, and timezones. See [reference input](REFERENCE_INPUT.md).
 
 ## Writing a Strategy
 
@@ -200,6 +226,12 @@ self._bar.timestamp  # unix timestamp (int)
 ```
 
 ## Optimization
+
+`backtestingfx.compat` strategies use `bt.optimize(...)` as in backtesting.py. For large
+parameter spaces, install `backtestingfx[sambo]` and pass `method="sambo"`: instead of
+running every combination, it uses earlier results to choose what to try next.
+
+The rest of this section covers signal grids in the top-level API.
 
 Grid-search parameters with the simulations running in parallel Rust threads:
 
@@ -508,16 +540,16 @@ Handle failures with `?` or a match. `run_with_swap()` enables optional financin
 Python `Engine(..., swap=config)` applies its configuration to Python
 callbacks and `run_native_sma()`. See [native swap execution](SWAPS.md#native-execution-and-optimization).
 
-## Why Rust?
+## Use from Rust
 
 The engine runs the same event loop, broker, and stats code from Rust and from the
 Python extension built with [PyO3](https://pyo3.rs).
 
-For a Rust project, add the checkout as a Cargo dependency:
+The crate is not on crates.io yet, so depend on the repository:
 
 ```toml
 [dependencies]
-backtestingfx = { path = "../backtestingfx" }
+backtestingfx = { git = "https://github.com/KhizarImran/backtestingfx" }
 ```
 
 Import `backtestingfx::engine::Engine` and implement
@@ -528,13 +560,6 @@ for a complete example. For reference order and cost rules, use
 `Broker::submit_reference_order`. Use `backtestingfx::optimise::run_signal_grid`
 to run native signal grids. Maturin enables the Python bindings when building
 the Python package.
-
-The [matched backtesting.py comparison](examples/benchmark.md) checks trades and
-full equity curves before timing both libraries. After bulk data ingestion,
-the [setup benchmark](examples/benchmark_ingestion.md) measures total execution
-about 48–50 times faster than the previous implementation, and 5.5–5.7 times
-faster than backtesting.py on matched 50,000- and 100,000-bar SMA runs. These local results
-include setup and statistics; speed depends on the data and strategy.
 
 ## Contributing and project direction
 
