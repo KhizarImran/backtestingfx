@@ -12,7 +12,8 @@ an import, or use the FX API for lots, swaps, leverage, and currency conversion.
 
 ![Time for one backtest from 2,000 to 200,000 bars in four libraries](https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/docs/images/scaling.png)
 
-The same SMA crossover on EURUSD hourly bars, on a 20-thread Core i7-12700. Every library
+The same SMA crossover on EURUSD hourly bars (the 2,000-bar sample, repeated for longer
+histories), on a 20-thread Core i7-12700. Every library
 reached the same final equity before its time counted. These runs use the FX API. Unmodified
 backtesting.py strategies run through `backtestingfx.compat` gain less: 1.9–3.2× on single
 runs and 1.2–1.6× on grids. [Method, versions, and all results](examples/benchmark.md).
