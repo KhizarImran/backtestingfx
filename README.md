@@ -8,9 +8,9 @@
 [backtesting.py](https://kernc.github.io/backtesting.py/) strategies faster by changing
 an import, or use the FX API for lots, swaps, leverage, and currency conversion.
 
-![Time for one backtest and for a 288-run parameter grid in four libraries](https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/docs/images/speed.png)
+![Time for one backtest and for a 288-run parameter grid in four libraries](https://raw.githubusercontent.com/KhizarImran/backtestingfx/dfd29069c7247d529cf5ab4965a247b6f9ff28f2/docs/images/speed.png)
 
-![Time for one backtest from 2,000 to 200,000 bars in four libraries](https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/docs/images/scaling.png)
+![Time for one backtest from 2,000 to 200,000 bars in four libraries](https://raw.githubusercontent.com/KhizarImran/backtestingfx/dfd29069c7247d529cf5ab4965a247b6f9ff28f2/docs/images/scaling.png)
 
 The same SMA crossover on EURUSD hourly bars (the 2,000-bar sample, repeated for longer
 histories), on a 20-thread Core i7-12700. Every library

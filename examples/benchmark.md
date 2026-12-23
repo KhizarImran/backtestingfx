@@ -44,7 +44,8 @@ Both libraries fork worker processes for grids on Linux. On other platforms
 ### Other libraries
 
 `python examples/benchmark_libraries.py docs/images` measures four libraries and draws the
-README charts. Medians on a Core i7-12700 with CPython 3.12, after one untimed warmup
+README charts. The README links to them by commit so they also render on PyPI; after
+redrawing, commit the images and update that commit in the links. Medians on a Core i7-12700 with CPython 3.12, after one untimed warmup
 (five samples per single run, three per grid):
 
 | Workload | backtestingfx | backtesting.py | backtrader | vectorbt |
