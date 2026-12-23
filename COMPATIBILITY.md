@@ -136,7 +136,7 @@ Pin the library and dependency versions for reproducible research. Record data
 source, instrument, timeframe, timezone, sizing, spread, commission, and
 conversion assumptions. Read [CHANGELOG.md](CHANGELOG.md) before upgrading:
 unchanged strategy code can produce different results after a modeling fix.
-The full bid–ask spread correction in Unreleased is one such example.
+The full bid–ask spread correction in 0.3.0 is one such example.
 
 With optional swaps enabled, also record signed long/short rates, the rollover
 timezone and time, weekday weights, and date overrides. Timezone rules come
