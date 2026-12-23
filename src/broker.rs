@@ -1145,6 +1145,7 @@ impl Broker {
         policy: ReferenceBroker,
     ) -> Result<Option<(f64, f64)>, MarginError> {
         let side = if entry.is_long { 1.0 } else { -1.0 };
+        let requested = entry.lot_size;
         let entry_price = policy.entry_price(entry.price, entry.is_long);
         let order_fee = self.reference_commission(policy, side * entry.lot_size, entry.price)?;
         let unit_cost = entry_price + order_fee / entry.lot_size;
@@ -1185,7 +1186,7 @@ impl Broker {
         self.reject(OrderRejection {
             timestamp: entry.timestamp,
             is_long: entry.is_long,
-            lot_size: entry.lot_size,
+            lot_size: requested,
             price: entry.price,
             reason: RejectionReason::InsufficientMargin,
             equity_after_entry: Some(equity),
