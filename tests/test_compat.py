@@ -803,6 +803,25 @@ class ScopeTest(unittest.TestCase):
             pd.testing.assert_series_equal(combined[number], single, check_names=False,
                                            check_series_type=False)
 
+    def test_parallel_runs_accept_values_that_cannot_be_pickled(self):
+        class Local(compat.Strategy):
+            should_buy = None
+
+            def next(self):
+                bar = len(self.data)
+                if bar % 6 == 3 and (self.should_buy is None or self.should_buy(bar)):
+                    self.buy(size=1)
+                elif bar % 6 == 0:
+                    self.position.close()
+
+        frames = [market_data(), market_data() * 2]
+        combined = fxlib.MultiBacktest(frames, Local, commission=lambda size, price: 0.0).run()
+        self.assertEqual(combined.loc["# Trades"].tolist(), [4, 4])
+
+        _, heatmap = compat.Backtest(market_data(), Local).optimize(
+            should_buy=[lambda bar: bar < 6, lambda bar: bar < 12], maximize="# Trades", return_heatmap=True)
+        self.assertEqual(heatmap.tolist(), [1, 2])
+
     def test_sambo_dependency_is_optional(self):
         bt = compat.Backtest(market_data(), FxSmaCross)
         with patch.dict("sys.modules", {"sambo": None}):
