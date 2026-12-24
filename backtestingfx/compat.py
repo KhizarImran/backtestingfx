@@ -36,31 +36,33 @@ __all__ = ("Backtest", "Strategy", "Order", "Position", "Trade")
 _FULL_EQUITY = 1.0 - sys.float_info.epsilon
 
 
-_worker_function = None
+_worker_task = None
 
 
-def _start_worker(function):
-    global _worker_function
-    _worker_function = function
+def _start_worker(function, items):
+    global _worker_task
+    _worker_task = function, items
 
 
-def _call_worker(item):
-    return _worker_function(item)
+def _call_worker(index):
+    function, items = _worker_task
+    return function(items[index])
 
 
 def _parallel_map(function, items):
     """Map in order over forked workers, since Python callbacks hold the GIL.
 
-    Fork passes the function and market data to workers without pickling, so locally
-    defined strategies work. Other platforms, and daemonic callers, run sequentially.
+    Fork passes the function and items to workers without pickling, and tasks are sent as
+    indexes, so locally defined strategies work. Other platforms, and daemonic callers,
+    run sequentially.
     """
     workers = 1
     if sys.platform.startswith("linux") and not multiprocessing.current_process().daemon:
         workers = min(len(os.sched_getaffinity(0)), len(items))
     if workers < 2:
         return [function(item) for item in items]
-    with multiprocessing.get_context("fork").Pool(workers, _start_worker, (function,)) as pool:
-        return pool.map(_call_worker, items, chunksize=math.ceil(len(items) / (workers * 4)))
+    with multiprocessing.get_context("fork").Pool(workers, _start_worker, (function, items)) as pool:
+        return pool.map(_call_worker, range(len(items)), chunksize=math.ceil(len(items) / (workers * 4)))
 
 
 def _public_metrics(stats):

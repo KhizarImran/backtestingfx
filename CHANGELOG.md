@@ -13,6 +13,9 @@
 ### Fixed
 - The README's backtesting.py example loads its dates as dates, so annualized
   results are no longer missing.
+- `MultiBacktest.run()` no longer fails on Linux when the strategy class is defined
+  inside a function or `commission` is a lambda. Strategy grids accept functions as
+  parameter values.
 
 ## [0.4.0] - 2026-12-23
 
