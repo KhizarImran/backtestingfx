@@ -1,0 +1,28 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "backtestingfx",
+  "description": "Backtesting engine written in Rust, for Python and Rust. Runs backtesting.py strategies through backtestingfx.compat, and FX strategies with lots, spread, swaps, margin and currency conversion.",
+  "folders": [],
+  "excludeFolders": [
+    ".github",
+    "data",
+    "examples",
+    "src",
+    "tests"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "ROADMAP.md"
+  ],
+  "rules": [
+    "backtestingfx and backtestingfx.compat both export Backtest and Strategy. Import both classes from the same module.",
+    "In backtestingfx, size orders in lots with buy(lot_size=0.1, stop_loss=..., take_profit=...).",
+    "In backtestingfx.compat, size orders in units with buy(size=1000, sl=..., tp=...). A size below 1 is a fraction of buying power.",
+    "backtestingfx.compat needs columns named Open, High, Low and Close, and a DatetimeIndex.",
+    "In backtestingfx.compat, pass finalize_trades=True to include trades still open on the last bar.",
+    "Use backtestingfx.lib only with backtestingfx.compat strategies.",
+    "backtestingfx.compat.Backtest has no plot() method. backtestingfx.Backtest has one.",
+    "backtestingfx.Backtest.optimize() takes a function that returns target lots per bar. backtestingfx.compat.Backtest.optimize() takes values for strategy class attributes."
+  ]
+}

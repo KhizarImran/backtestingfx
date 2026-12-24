@@ -1,3 +1,8 @@
+// `cargo test` compiles and runs the example in the Rust guide.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/rust.md")]
+struct RustGuide;
+
 // PyO3 must see literal field attributes when its class macro expands.
 // Emit the same struct without Python attributes for a native-only build.
 macro_rules! python_fields {

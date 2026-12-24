@@ -35,6 +35,8 @@ import pandas as pd
 from backtestingfx.compat import Backtest, Strategy
 from backtestingfx.lib import crossover
 
+URL = "https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/data/EURUSD_1H.csv"
+
 def sma(values, window):
     return pd.Series(values).rolling(window).mean()
 
@@ -52,7 +54,7 @@ class SmaCross(Strategy):
         elif crossover(self.slow_sma, self.fast_sma):
             self.position.close()
 
-df = pd.read_csv("data/EURUSD_1H.csv")
+df = pd.read_csv(URL)
 df.index = pd.to_datetime(df.pop("timestamp"), utc=True)
 df = df.rename(columns=str.capitalize)
 
@@ -75,9 +77,10 @@ class Breakout(Strategy):
         if price > max(bar.high for bar in self.data[-25:-1]):
             self.buy(lot_size=0.1, stop_loss=price - .0030, take_profit=price + .0060)
 
-df = pd.read_csv("data/EURUSD_1H.csv")
+df = pd.read_csv(URL)
 bt = Backtest(df, Breakout, cash=10_000, spread=0.0001, commission=7)
-print(bt.run())
+stats = bt.run()
+print(stats)
 ```
 
 ### Interactive HTML report
@@ -89,7 +92,6 @@ pip install "backtestingfx[report]"
 ```
 
 ```python
-bt.run()
 bt.plot("strategy-report.html")
 ```
 
@@ -97,6 +99,16 @@ The report includes candlesticks, trade entries and exits, equity, drawdown,
 trade diagnostics, and a complete trade ledger. With swaps enabled, it also
 shows financing totals, calendar assumptions, and dated postings. Plotly is embedded in the file,
 so the report works offline without a server.
+
+## Guides
+
+- [Getting started](docs/getting-started.md)
+- [Choosing an API](docs/choosing-an-api.md)
+- [Moving from backtesting.py](docs/from-backtesting-py.md)
+- [Orders, stops and targets](docs/orders.md)
+- [Optimization](docs/optimization.md)
+- [Strategy helpers](docs/helpers.md)
+- [Using the Rust crate](docs/rust.md)
 
 ## Installation
 
@@ -140,18 +152,41 @@ from backtestingfx import Backtest, Strategy
 
 class MyStrategy(Strategy):
     def init(self):
-        # called once before the loop starts
-        # self._bars contains all Bar objects if you need to pre-compute
-        pass
+        self.entries = 0          # called once, before the first next()
 
     def next(self):
-        # self._bar  — current bar (open, high, low, close, volume, timestamp)
-        # self._broker — the broker instance (advanced use)
+        bar = self.data[-1]       # the current bar
+        if bar.close > 1.1850 and not self.has_positions:
+            self.buy(lot_size=0.1, stop_loss=1.1800, take_profit=1.1950)
+            self.entries += 1
+        elif bar.close < 1.1820:
+            self.close_all()
+```
 
-        if self._bar.close > 1.1000:
-            self.buy(lot_size=0.1, stop_loss=1.0950, take_profit=1.1100)
+`self.data` holds the bars up to the current one, so `self.data[-2]` is the previous
+bar. `self.index` is the number of the current bar, starting at 0.
+
+To calculate indicators once instead of on every bar, pass `data_mode="reference"`.
+`init()` can then read whole columns, which must be named `Open`, `High`, `Low` and
+`Close`:
+
+```python
+class PrecomputedSma(Strategy):
+    def init(self):
+        close = pd.Series(self.data.Close)
+        self.fast = close.rolling(10).mean().to_numpy()
+        self.slow = close.rolling(50).mean().to_numpy()
+
+    def next(self):
+        if self.fast[self.index] > self.slow[self.index]:
+            if not self.has_positions:
+                self.buy(lot_size=0.1)
         else:
             self.close_all()
+
+data = df.rename(columns=str.capitalize)
+data.index = pd.to_datetime(data.pop("Timestamp"), utc=True)
+stats = Backtest(data, PrecomputedSma, data_mode="reference").run()
 ```
 
 ### Strategy methods
@@ -178,12 +213,7 @@ in constant time without copying positions. Before a run, they return `False`
 and `0`. The direct Python `Broker` API provides the same read-only properties.
 
 `self.positions` still returns a list of position snapshots. Use it when you
-need IDs, sizes, or stop levels. For example:
-
-```python
-if not self.has_positions:
-    self.buy(0.1)
-```
+need IDs, sizes, or stop levels.
 
 ### Trailing stops and scaling out
 
@@ -196,17 +226,17 @@ keep trailing it.
 class TrailingBreakout(Strategy):
     def next(self):
         if not self.has_positions:
-            self.buy(1.0, stop_loss=self._bar.close - 0.0050)
+            self.buy(1.0, stop_loss=self.data[-1].close - 0.0050)
             return
 
         position = self.positions[0]
 
         # take half off once the trade is 50 pips up
-        if self._bar.close > position.entry_price + 0.0050 and position.lot_size > 0.5:
+        if self.data[-1].close > position.entry_price + 0.0050 and position.lot_size > 0.5:
             self.close_partial(position.id, 0.5)
 
         # trail the stop 50 pips behind price, never backwards
-        trail = self._bar.close - 0.0050
+        trail = self.data[-1].close - 0.0050
         if position.stop_loss is None or trail > position.stop_loss:
             self.update_sl(position.id, trail)
 ```
@@ -218,14 +248,8 @@ zero or negative sizes.
 
 ### Bar fields
 
-```python
-self._bar.open
-self._bar.high
-self._bar.low
-self._bar.close
-self._bar.volume
-self._bar.timestamp  # unix timestamp (int)
-```
+Each bar in `self.data` has `open`, `high`, `low`, `close`, `volume`, and `timestamp`,
+which is in Unix seconds.
 
 ## Optimization
 
@@ -289,7 +313,7 @@ default. Import `SwapConfig` from `backtestingfx`; see `examples/swaps.py`.
 ```python
 Backtest(
     df,                       # pandas DataFrame with OHLCV columns
-    StrategyClass,
+    MyStrategy,
     cash=10000.0,             # starting account balance in USD
     commission=0.0,           # account-currency commission per lot per side
     spread=0.0,               # full bid–ask width in price units (0.0001 = 1 EURUSD pip)
