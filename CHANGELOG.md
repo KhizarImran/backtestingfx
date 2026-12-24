@@ -5,6 +5,10 @@
 ### Added
 - Descriptions and type hints for the whole public Python API, shown by `help()`,
   editors, and type checkers. `Position` can be imported from `backtestingfx`.
+- Guides in `docs/` for getting started, choosing an API, moving from backtesting.py,
+  orders, optimization, strategy helpers, and Rust. Tests run their examples and the
+  README's.
+- `context7.json`, which selects the pages [Context7](https://context7.com) indexes.
 
 ### Fixed
 - The README's backtesting.py example loads its dates as dates, so annualized
