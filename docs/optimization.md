@@ -13,7 +13,6 @@ Both APIs have `Backtest.optimize()`, and they work differently:
 ## Setup
 
 ```python
-import numpy as np
 import pandas as pd
 
 URL = "https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/data/EURUSD_1H.csv"
@@ -28,6 +27,7 @@ the position to hold on every bar: positive lots for long, negative for short, `
 flat.
 
 ```python
+import numpy as np
 from backtestingfx import Backtest
 
 def sma_cross(df, fast, slow):
@@ -59,6 +59,7 @@ print(len(results), params, round(stats.total_return_pct, 2))
 Pass a list or range for each class attribute you want to vary:
 
 ```python
+import pandas as pd
 from backtestingfx.compat import Backtest, Strategy
 from backtestingfx.lib import crossover
 
@@ -131,6 +132,8 @@ A search picks whatever worked on the data you gave it, which may not work on ot
 Search on one part of the history, then run the winner on a later part:
 
 ```python
+from backtestingfx.compat import Backtest
+
 search, check = data.iloc[:1400], data.iloc[1400:]
 best = Backtest(search, SmaCross, commission=.0002).optimize(
     fast=range(5, 30, 5), slow=range(40, 100, 10), maximize="Return [%]")

@@ -7,7 +7,6 @@ Limit and stop entry orders are available in `backtestingfx.compat`. The
 
 ```python
 import pandas as pd
-from backtestingfx.compat import Backtest, Strategy
 
 URL = "https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/data/EURUSD_1H.csv"
 df = pd.read_csv(URL)
@@ -42,6 +41,8 @@ Values above 1 must be whole numbers, so `size=1.5` raises a `ValueError`.
 ## Limit order with a stop loss and take profit
 
 ```python
+from backtestingfx.compat import Backtest, Strategy
+
 class BuyTheDip(Strategy):
     def next(self):
         if not self.position and not self.orders:
@@ -66,6 +67,8 @@ other way round. Anything else raises a `ValueError`.
 the stops and targets of open trades.
 
 ```python
+from backtestingfx.compat import Backtest, Strategy
+
 class CancelAfterFiveBars(Strategy):
     def next(self):
         if len(self.data) == 100:
@@ -88,6 +91,8 @@ Canceling an order that has already filled or been canceled raises a `ValueError
 Assign to `trade.sl` or `trade.tp` to move the level, or assign `None` to remove it.
 
 ```python
+from backtestingfx.compat import Backtest, Strategy
+
 class ScaleOut(Strategy):
     def next(self):
         price = self.data.Close[-1]
@@ -115,6 +120,8 @@ By default, a sell closes long trades first, oldest first, and opens a short onl
 what is left. Pass `hedging=True` to keep both:
 
 ```python
+from backtestingfx.compat import Backtest, Strategy
+
 class BuyThenSell(Strategy):
     def next(self):
         if len(self.data) == 10:

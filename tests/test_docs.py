@@ -1,5 +1,7 @@
 """Run the Python examples in the guides and compare what they print."""
 
+import ast
+import builtins
 import contextlib
 import importlib.util
 import io
@@ -17,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 URL = "https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/data/EURUSD_1H.csv"
 PAGES = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 BLOCK = re.compile(r"^```python\n(.*?)^```\n(?:\n```text\n(.*?)^```)?", re.S | re.M)
+# Context7 and readers take one example at a time, so only these may come from an earlier one.
+SHARED = {"df", "data", "bt", "stats", "MyStrategy", "SmaCross", "TrailingEntry"}
 OPTIONAL = {"sambo": "sambo", "bt.plot(": "plotly"}
 
 
@@ -48,6 +52,23 @@ class DocsTest(unittest.TestCase):
                         os.chdir(previous)
                     if expected is not None:
                         self.assertEqual(output.getvalue(), expected)
+
+    def test_examples_import_and_define_what_they_use(self):
+        for page in PAGES:
+            text = page.read_text(encoding="utf-8")
+            for match in BLOCK.finditer(text):
+                defined, used = {*dir(builtins), *SHARED}, set()
+                for node in ast.walk(ast.parse(match[1])):
+                    if isinstance(node, ast.Name):
+                        (used if isinstance(node.ctx, ast.Load) else defined).add(node.id)
+                    elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                        defined.add(node.name)
+                    elif isinstance(node, ast.arg):
+                        defined.add(node.arg)
+                    elif isinstance(node, ast.alias):
+                        defined.add(node.asname or node.name)
+                with self.subTest(page=page.name, line=text.count("\n", 0, match.start()) + 1):
+                    self.assertEqual(used - defined, set())
 
     def test_relative_links_point_at_real_pages_and_headings(self):
         for page in PAGES:

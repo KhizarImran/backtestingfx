@@ -58,6 +58,9 @@ to numeric values; datetime strings and a DatetimeIndex keep their own units.
 Boolean, missing, nonfinite, and out-of-range timestamps raise `ValueError`.
 
 ```python
+import pandas as pd
+from backtestingfx import Backtest
+
 df = pd.DataFrame({
 	"timestamp": [1767225600000, 1767229200000],
 	"open": [1.1, 1.1], "high": [1.1, 1.1],

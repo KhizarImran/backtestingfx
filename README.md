@@ -77,6 +77,7 @@ class Breakout(Strategy):
         if price > max(bar.high for bar in self.data[-25:-1]):
             self.buy(lot_size=0.1, stop_loss=price - .0030, take_profit=price + .0060)
 
+URL = "https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/data/EURUSD_1H.csv"
 df = pd.read_csv(URL)
 bt = Backtest(df, Breakout, cash=10_000, spread=0.0001, commission=7)
 stats = bt.run()
@@ -171,6 +172,9 @@ To calculate indicators once instead of on every bar, pass `data_mode="reference
 `Close`:
 
 ```python
+import pandas as pd
+from backtestingfx import Backtest, Strategy
+
 class PrecomputedSma(Strategy):
     def init(self):
         close = pd.Series(self.data.Close)
@@ -223,6 +227,8 @@ banks part of a position and leaves the remainder running under the same id, so 
 keep trailing it.
 
 ```python
+from backtestingfx import Strategy
+
 class TrailingBreakout(Strategy):
     def next(self):
         if not self.has_positions:
@@ -311,7 +317,9 @@ timezone, weekday multipliers, and holiday overrides. Swaps are disabled by
 default. Import `SwapConfig` from `backtestingfx`; see `examples/swaps.py`.
 
 ```python
-Backtest(
+from backtestingfx import Backtest
+
+bt = Backtest(
     df,                       # pandas DataFrame with OHLCV columns
     MyStrategy,
     cash=10000.0,             # starting account balance in USD
@@ -330,6 +338,8 @@ timeline. Both flags default to `False` on that timeline. Omit both flags to
 execute FX orders immediately at the current close and liquidate at the last close.
 
 ```python
+from backtestingfx import Backtest
+
 bt = Backtest(data, MyStrategy, data_mode="reference",
               trade_on_close=False, finalize_trades=False)
 result = bt.run()
@@ -489,6 +499,8 @@ For other pairs with a USD account, example inputs are:
 | USDJPY | JPYUSD rate (e.g. `0.0067`) |
 
 ```python
+from backtestingfx import Backtest
+
 bt = Backtest(df, MyStrategy, cash=10000.0, spread=0.00015, quote_to_account=1.27)
 ```
 
