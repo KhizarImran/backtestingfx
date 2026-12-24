@@ -52,7 +52,8 @@ class SmaCross(Strategy):
         elif crossover(self.slow_sma, self.fast_sma):
             self.position.close()
 
-df = pd.read_csv("data/EURUSD_1H.csv", index_col="timestamp", parse_dates=True)
+df = pd.read_csv("data/EURUSD_1H.csv")
+df.index = pd.to_datetime(df.pop("timestamp"), utc=True)
 df = df.rename(columns=str.capitalize)
 
 bt = Backtest(df, SmaCross, cash=10_000, commission=.0002)

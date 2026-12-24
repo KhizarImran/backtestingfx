@@ -138,7 +138,10 @@ type LiveOrder = (u64, f64, Option<f64>, Option<f64>, Option<u64>, bool);
 
 python_fields! {
     #[pyclass]
+    /// Low-level account used by the engine. Most strategies should use the ``Strategy``
+    /// methods, which fill in ``price`` and ``timestamp``.
     pub struct Broker {
+        /// Cash balance, excluding open profit or loss.
         pub cash: f64 => pyo3(get),
         pub initial_cash: f64,
         next_id: u64,
@@ -150,6 +153,7 @@ python_fields! {
         pub spread: f64,
         pub contract_size: f64,
         pub quote_to_account: f64,
+        /// Overnight financing paid so far.
         pub total_swap: f64 => pyo3(get),
         pub swap_charges: Vec<SwapCharge>,
         pub(crate) risk: RiskState,
@@ -1268,16 +1272,19 @@ impl Broker {
         Ok(broker)
     }
 
+    /// Snapshots of the open positions.
     #[pyo3(name = "positions")]
     fn py_positions(&self) -> Vec<Position> {
         self.positions()
     }
 
+    /// Number of open positions.
     #[getter]
     fn position_count(&self) -> usize {
         self.positions.len()
     }
 
+    /// Whether any position is open.
     #[getter]
     fn has_positions(&self) -> bool {
         !self.positions.is_empty()
@@ -1367,38 +1374,45 @@ impl Broker {
         self.trade_history.clone()
     }
 
+    /// The margin settings, or None.
     #[getter(margin)]
     fn py_margin(&self) -> Option<MarginConfig> {
         self.margin()
     }
 
+    /// "unrestricted", "active", "liquidated" or "failed".
     #[getter(account_status)]
     fn py_account_status(&self) -> &'static str {
         self.account_status()
     }
 
+    /// Details of the stop-out, or None.
     #[getter(liquidation)]
     fn py_liquidation(&self) -> Option<Liquidation> {
         self.liquidation()
     }
 
+    /// Orders refused so far.
     #[getter]
     fn order_rejections(&self) -> Vec<OrderRejection> {
         self.order_rejections.clone()
     }
 
+    /// Margin held by open positions at ``price``.
     #[pyo3(name = "used_margin")]
     fn py_used_margin(&self, price: f64) -> PyResult<f64> {
         validation::positive("price", price)?;
         Ok(self.used_margin(price)?)
     }
 
+    /// Equity minus used margin at ``price``.
     #[pyo3(name = "free_margin")]
     fn py_free_margin(&self, price: f64) -> PyResult<f64> {
         validation::positive("price", price)?;
         Ok(self.free_margin(price)?)
     }
 
+    /// Open a long position at midpoint ``price`` plus half the spread.
     #[pyo3(name = "buy")]
     fn py_buy(
         &mut self,
@@ -1412,6 +1426,7 @@ impl Broker {
         Ok(self.buy(price, lot_size, timestamp, stop_loss, take_profit))
     }
 
+    /// Open a short position at midpoint ``price`` minus half the spread.
     #[pyo3(name = "sell")]
     fn py_sell(
         &mut self,
@@ -1425,6 +1440,7 @@ impl Broker {
         Ok(self.sell(price, lot_size, timestamp, stop_loss, take_profit))
     }
 
+    /// Close one position. Does nothing if it is not open.
     #[pyo3(name = "close_position")]
     fn py_close_position(&mut self, id: u64, price: f64, timestamp: i64) -> PyResult<()> {
         validation::positive("price", price)?;
@@ -1432,6 +1448,7 @@ impl Broker {
         Ok(())
     }
 
+    /// Close part of a position.
     #[pyo3(name = "close_partial")]
     fn py_close_partial(
         &mut self,
@@ -1446,12 +1463,14 @@ impl Broker {
         Ok(())
     }
 
+    /// Move a stop loss. Returns False if the position is not open.
     #[pyo3(name = "update_sl")]
     fn py_update_sl(&mut self, id: u64, stop_loss: f64) -> PyResult<bool> {
         validation::positive("stop_loss", stop_loss)?;
         Ok(self.update_sl(id, stop_loss))
     }
 
+    /// Close every position.
     #[pyo3(name = "close_all")]
     fn py_close_all(&mut self, price: f64, timestamp: i64) -> PyResult<()> {
         validation::positive("price", price)?;
@@ -1459,6 +1478,7 @@ impl Broker {
         Ok(())
     }
 
+    /// Cash plus open profit or loss at ``current_price``.
     #[pyo3(name = "equity")]
     fn py_equity(&self, current_price: f64) -> PyResult<f64> {
         validation::positive("price", current_price)?;

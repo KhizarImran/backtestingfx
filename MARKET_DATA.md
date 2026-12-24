@@ -124,7 +124,7 @@ and timestamp-order problems return typed errors.
 Existing native callers must handle the result:
 
 ```rust
-use _backtestingfx::data::load_csv;
+use backtestingfx::data::load_csv;
 
 let bars = load_csv("data/EURUSD_1H.csv")?;
 ```
@@ -132,7 +132,7 @@ let bars = load_csv("data/EURUSD_1H.csv")?;
 Integer epoch CSV fields require the explicit-unit entry point:
 
 ```rust
-use _backtestingfx::data::{load_csv_with_timestamp_unit, TimestampUnit};
+use backtestingfx::data::{load_csv_with_timestamp_unit, TimestampUnit};
 
 let bars = load_csv_with_timestamp_unit("prices.csv", TimestampUnit::Milliseconds)?;
 ```

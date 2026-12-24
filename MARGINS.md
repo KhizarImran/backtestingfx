@@ -151,7 +151,7 @@ timeline and displays `LIQUIDATED`.
 it before running:
 
 ```rust
-use _backtestingfx::margin::{MarginConfig, OrderOutcome};
+use backtestingfx::margin::{MarginConfig, OrderOutcome};
 
 let config = MarginConfig::new(30.0, 0.5)?;
 let mut engine = Engine::new(data, 1000.0, 0.0, 0.0, 100000.0, 1.0)

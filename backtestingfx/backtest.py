@@ -1,7 +1,12 @@
+"""FX strategies and backtests, sized in lots."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
 import itertools
 import operator
 import warnings
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from backtestingfx import _backtestingfx as _rust  # type: ignore
 import numpy as np
@@ -10,6 +15,9 @@ from backtestingfx._timestamps import UNITS, index_seconds, timestamp_value
 from backtestingfx._input import (
     InputMode, ReferenceSnapshot, prepare_reference, reference_columns,
 )
+
+if TYPE_CHECKING:
+    from backtestingfx._backtestingfx import MarginConfig, OrderResult, Position, Stats, SwapConfig
 
 
 class _DataView:
@@ -141,6 +149,24 @@ class _ReferenceDataView(_DataView):
 
 
 class Strategy:
+    """Base class for FX strategies. Subclass it and implement ``next()``.
+
+    ``next()`` runs once per bar, oldest first. Orders are sized in lots. By
+    default they fill immediately at the current bar's close, adjusted by half the
+    spread, and any position still open is closed on the last bar.
+
+        class Breakout(Strategy):
+            def next(self):
+                if self.index < 24 or self.has_positions:
+                    return
+                price = self.data[-1].close
+                if price > max(bar.high for bar in self.data[-25:-1]):
+                    self.buy(0.1, stop_loss=price - .003, take_profit=price + .006)
+
+    To run a backtesting.py strategy, subclass ``backtestingfx.compat.Strategy``
+    instead. Its orders are sized in units and fill on the next bar.
+    """
+
     def __init__(self):
         self._bars: Any = None
         self._bar: Any = None
@@ -151,20 +177,29 @@ class Strategy:
         self._queued_execution = False
 
     @property
-    def positions(self):
+    def positions(self) -> list[Position]:
+        """Snapshots of the open positions. Read ``id`` here to close or adjust one."""
         positions = self._broker.positions() if self._broker else []
         return positions if self._snapshot is None else [self._snapshot.record(p) for p in positions]
 
     @property
-    def position_count(self):
+    def position_count(self) -> int:
+        """Number of open positions."""
         return self._broker.position_count if self._broker is not None else 0
 
     @property
-    def has_positions(self):
+    def has_positions(self) -> bool:
+        """Whether any position is open. Cheaper than reading ``positions``."""
         return self._broker.has_positions if self._broker is not None else False
 
     @property
-    def data(self):
+    def data(self) -> Any:
+        """Bars up to and including the current one; ``data[-1]`` is the current ``Bar``.
+
+        Supports ``len()``, indexing, and slicing. With ``data_mode="reference"``,
+        columns are also available as arrays, such as ``data.Close``.
+        During ``init()`` in the default mode this holds only the first bar.
+        """
         if self._snapshot is not None or self._queued_execution:
             return self._data_view
         if not self._bars:
@@ -175,57 +210,93 @@ class Strategy:
         return self._data_view
 
     @property
-    def index(self):
+    def index(self) -> int:
+        """Zero-based number of the current bar."""
         return self._index
 
     @property
-    def cash(self):
+    def cash(self) -> float:
+        """Cash balance, excluding profit or loss on open positions."""
         return self._broker.cash if self._broker else 0.0
 
     @property
-    def equity(self):
+    def equity(self) -> float:
+        """Cash plus open profit or loss, valued at the current close."""
         return self._broker.equity(self._bar.close) if self._broker else 0.0
 
     @property
-    def used_margin(self):
+    def used_margin(self) -> float:
+        """Margin held by open positions, or 0 when ``Backtest`` has no ``margin``."""
         return self._broker.used_margin(self._bar.close) if self._broker is not None else 0.0
 
     @property
-    def free_margin(self):
+    def free_margin(self) -> float:
+        """Equity minus used margin at the current close."""
         return self._broker.free_margin(self._bar.close) if self._broker is not None else 0.0
 
-    def init(self):
+    def init(self) -> None:
+        """Override to prepare the strategy. Runs once, before the first ``next()``."""
         pass
 
-    def next(self):
+    def next(self) -> None:
+        """Override with the trading logic. Runs once for each bar."""
         pass
 
-    def execution_warmup(self):
-        """Number of additional bars to skip after bar zero in queued execution."""
+    def execution_warmup(self) -> int:
+        """Number of extra bars to skip before the first ``next()``.
+
+        Used only when ``trade_on_close`` or ``finalize_trades`` is set, where the
+        first bar is always skipped.
+        """
         return 0
 
-    def buy(self, lot_size, stop_loss=None, take_profit=None):
+    def buy(self, lot_size: float, stop_loss: float | None = None,
+            take_profit: float | None = None) -> OrderResult:
+        """Open a long position of ``lot_size`` lots.
+
+        One lot is ``contract_size`` units, 100,000 by default, so 0.1 is 10,000
+        units. ``stop_loss`` and ``take_profit`` are prices, not distances, and are
+        first checked on the next bar. Each call opens a separate position.
+
+        Check ``accepted`` on the result when margin is enabled: a rejected order
+        does not raise.
+        """
         return self._broker.buy(
             self._bar.close, lot_size, self._bar.timestamp, stop_loss, take_profit
         )
 
-    def sell(self, lot_size, stop_loss=None, take_profit=None):
+    def sell(self, lot_size: float, stop_loss: float | None = None,
+             take_profit: float | None = None) -> OrderResult:
+        """Open a short position of ``lot_size`` lots.
+
+        This does not close or reduce long positions; use ``close_all()`` or
+        ``close_position()`` for that. See ``buy()`` for the arguments and result.
+        """
         return self._broker.sell(
             self._bar.close, lot_size, self._bar.timestamp, stop_loss, take_profit
         )
 
-    def close_all(self):
+    def close_all(self) -> None:
+        """Close every open position."""
         self._broker.close_all(self._bar.close, self._bar.timestamp)
 
-    def close_position(self, id):
+    def close_position(self, id: int) -> None:
+        """Close the position with this ``id``. Does nothing if it is not open."""
         self._broker.close_position(id, self._bar.close, self._bar.timestamp)
 
-    def close_partial(self, id, lot_size):
-        """Close `lot_size` lots of a position, leaving the rest open."""
+    def close_partial(self, id: int, lot_size: float) -> None:
+        """Close ``lot_size`` lots of a position, leaving the rest open.
+
+        A size at or above the position closes it. Zero or negative sizes are ignored.
+        """
         self._broker.close_partial(id, lot_size, self._bar.close, self._bar.timestamp)
 
-    def update_sl(self, id, stop_loss):
-        """Move a position's stop loss. Returns False if there is no such position."""
+    def update_sl(self, id: int, stop_loss: float) -> bool:
+        """Move a position's stop loss to a new price.
+
+        Returns False if there is no such position. The stop may move in either
+        direction, so check the current level first when trailing.
+        """
         return self._broker.update_sl(id, stop_loss)
 
 
@@ -275,40 +346,58 @@ class _Adapter:
 
 
 class Backtest:
-    """Backtest midpoint OHLC data with a full bid–ask spread in price units.
+    """Run an FX strategy, or a grid of signals, over OHLC data.
 
-    In data_mode='fx' (default), OHLCV and timestamp names are case-insensitive.
-    Numeric timestamp columns require timestamp_unit='s', 'ms', 'us', or 'ns'.
-    Naive datetimes mean UTC; aware datetimes retain their UTC instant. All
-    timestamps floor to whole Unix seconds before ordering checks.
+        bt = Backtest(df, MyStrategy, cash=10_000, spread=0.0001, commission=7)
+        stats = bt.run()
 
-    data_mode='reference' uses exact Open/High/Low/Close names and preserves
-    the prepared pandas index, including periods, duplicates and nanoseconds.
-    Orders and sizing still use the FX API; calendar swaps require FX mode.
+    Args:
+        df: DataFrame with open, high, low and close columns in any letter case,
+            and optionally volume. Times come from a DatetimeIndex or a
+            ``timestamp`` column and must be strictly increasing.
+        strategy_class: ``Strategy`` subclass for ``run()``. Not needed for
+            ``optimize()``.
+        cash: Starting balance in account currency.
+        commission: Account currency charged per lot on each side of a trade.
+        spread: Full bid-ask width in price units; 0.0001 is one EURUSD pip.
+            Prices are treated as midpoints, so each fill pays half.
+        contract_size: Units in one lot.
+        quote_to_account: Fixed rate from the quote currency to account currency.
+        swap: ``SwapConfig`` for overnight financing. Off by default.
+        timestamp_unit: "s", "ms", "us" or "ns". Required when the ``timestamp``
+            column is numeric.
+        margin: ``MarginConfig`` to enable leverage limits and stop-outs. Off by
+            default, which means unlimited buying power.
+        data_mode: "fx", or "reference" to accept backtesting.py-style data with
+            exact Open/High/Low/Close names and to keep its index labels. Swaps
+            need "fx".
+        trade_on_close: When orders fill. None (default) fills at the current
+            close. False waits for the next bar's open. True also waits for the
+            next bar, but fills at the close of the bar that placed the order.
+        finalize_trades: Whether to close open positions on the last bar. Once
+            this or ``trade_on_close`` is set, positions stay open unless this
+            is True; otherwise they are always closed.
 
-    Passing trade_on_close or finalize_trades enables queued market orders
-    and a first callback after bar zero. Both flags default to False in that mode.
-
-    Fills apply half the spread on each side of the midpoint. Open equity marks
-    positions at their closing bid/ask, excluding future exit commission.
+    Datetimes without a timezone are read as UTC, and times are floored to whole
+    seconds in "fx" mode. Each ``run()`` starts from a fresh account.
     """
 
     def __init__(
         self,
-        df,
-        strategy_class=None,  # optional: optimize() uses a signal function instead
-        cash=10000.0,
-        commission=0.0,
-        spread=0.0,
-        contract_size=100000.0,
-        quote_to_account=1.0,
+        df: pd.DataFrame,
+        strategy_class: type[Strategy] | None = None,  # optional: optimize() uses a signal function instead
+        cash: float = 10000.0,
+        commission: float = 0.0,
+        spread: float = 0.0,
+        contract_size: float = 100000.0,
+        quote_to_account: float = 1.0,
         *,
-        swap=None,
-        timestamp_unit=None,
-        margin=None,
-        data_mode="fx",
-        trade_on_close=None,
-        finalize_trades=None,
+        swap: SwapConfig | None = None,
+        timestamp_unit: str | None = None,
+        margin: MarginConfig | None = None,
+        data_mode: str = "fx",
+        trade_on_close: bool | None = None,
+        finalize_trades: bool | None = None,
     ):
         if not isinstance(df, pd.DataFrame):
             raise TypeError("market data must be a pandas DataFrame")
@@ -433,7 +522,12 @@ class Backtest:
             engine._set_reference_broker(*self._reference_broker)
         return engine
 
-    def run(self):
+    def run(self) -> Stats:
+        """Run the strategy and return its ``Stats``.
+
+        With ``data_mode="reference"`` the result has the same fields, and its times
+        use the labels of the input index.
+        """
         if self._strategy_class is None:
             raise ValueError("Backtest needs a strategy_class to run(); use optimize() for signal functions")
 
@@ -464,7 +558,8 @@ class Backtest:
         self._report_snapshot = snapshot
         return self._stats
 
-    def optimize(self, signal_fn, maximize="total_return_pct", **grid):
+    def optimize(self, signal_fn: Callable[..., Any], maximize: str = "total_return_pct",
+                 **grid: Iterable[Any]) -> list[tuple[dict[str, Any], Stats]]:
         """Grid-search `signal_fn` over the given parameter ranges. Best result first.
 
         `signal_fn(df, **params)` is called once per combination and returns one target
@@ -517,7 +612,12 @@ class Backtest:
             reverse=True,
         )
 
-    def plot(self, filename="backtest.html", open_browser=True):
+    def plot(self, filename: str = "backtest.html", open_browser: bool = True) -> str:
+        """Write an interactive HTML report of the last ``run()`` and return its path.
+
+        Needs Plotly: ``pip install "backtestingfx[report]"``. Pass
+        ``open_browser=False`` in scripts and on servers.
+        """
         if self._stats is None:
             raise RuntimeError("Run the backtest before plotting it")
 

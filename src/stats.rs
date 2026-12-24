@@ -6,26 +6,49 @@ use pyo3::prelude::*;
 
 python_fields! {
     #[pyclass]
+    /// Results of a run, returned by ``Backtest.run()``. Print it for a summary.
+    ///
+    /// Money is in account currency and values ending in ``_pct`` are percentages.
     pub struct Stats {
+        /// Starting balance.
         pub initial_cash: f64 => pyo3(get),
+        /// Balance at the end, excluding open positions.
         pub final_cash: f64 => pyo3(get),
+        /// Balance at the end, including open positions.
         pub final_equity: f64 => pyo3(get),
+        /// Positions still open at the end.
         pub open_positions: Vec<Position> => pyo3(get),
+        /// Return on the starting balance, as a percentage.
         pub total_return_pct: f64 => pyo3(get),
+        /// Closed trades. Each partial close counts.
         pub num_trades: usize => pyo3(get),
+        /// Trades with a net profit.
         pub num_wins: usize => pyo3(get),
+        /// Percentage of trades with a net profit, or 0 without trades.
         pub win_rate_pct: f64 => pyo3(get),
+        /// Average net profit or loss per trade.
         pub avg_pnl: f64 => pyo3(get),
+        /// Largest net profit of a single trade.
         pub best_trade: f64 => pyo3(get),
+        /// Largest net loss, or smallest profit, of a single trade.
         pub worst_trade: f64 => pyo3(get),
+        /// Total profit divided by total loss. Infinite when no trade lost money.
         pub profit_factor: f64 => pyo3(get),
+        /// Largest fall from a peak in equity, as a positive percentage.
         pub max_drawdown_pct: f64 => pyo3(get),
+        /// Mean divided by standard deviation of returns per bar. Not annualized.
         pub sharpe_ratio: f64 => pyo3(get),
+        /// Starting balance, then equity after each bar, so one longer than the data.
         pub equity_curve: Vec<f64> => pyo3(get),
+        /// Closed trades, in the order they closed.
         pub trades: Vec<Trade> => pyo3(get),
+        /// Total overnight financing. Negative is a cost.
         pub total_swap: f64 => pyo3(get),
+        /// Each overnight financing payment.
         pub swap_charges: Vec<SwapCharge> => pyo3(get),
+        /// Orders refused, for example for insufficient margin.
         pub order_rejections: Vec<OrderRejection> => pyo3(get),
+        /// Bars on which ``backtestingfx.compat`` deferred a stop or target to a later bar.
         pub ambiguous_brackets: Vec<i64> => pyo3(get),
         risk: RiskState,
     }
@@ -82,16 +105,19 @@ impl Stats {
 #[cfg(feature = "python")]
 #[pymethods]
 impl Stats {
+    /// The margin settings used, or None.
     #[getter(margin)]
     fn py_margin(&self) -> Option<MarginConfig> {
         self.margin()
     }
 
+    /// "unrestricted" without margin, otherwise "active", "liquidated" or "failed".
     #[getter(account_status)]
     fn py_account_status(&self) -> &'static str {
         self.account_status()
     }
 
+    /// Details of the stop-out that ended trading, or None.
     #[getter(liquidation)]
     fn py_liquidation(&self) -> Option<Liquidation> {
         self.liquidation()

@@ -70,10 +70,19 @@ impl From<SwapError> for PyErr {
 
 python_fields! {
     #[pyclass(frozen, from_py_object)]
-    /// Signed account-currency cash per lot, with local rollover calendar settings.
     #[derive(Debug, Clone)]
+    /// Overnight financing for ``Backtest(swap=...)``.
+    ///
+    /// ``long`` and ``short`` are account currency per lot per day: negative is a charge.
+    /// They apply once a day at ``rollover_time`` ("HH:MM") in ``timezone``.
+    ///
+    /// ``weekday_multipliers`` has seven values starting on Monday and defaults to
+    /// ``[1, 1, 3, 1, 1, 0, 0]``. ``date_multipliers`` overrides single days, such as
+    /// ``{"2026-12-25": 0}``.
     pub struct SwapConfig {
+        /// Account currency per lot per day for long positions.
         long: f64 => pyo3(get),
+        /// Account currency per lot per day for short positions.
         short: f64 => pyo3(get),
         timezone: Tz,
         time: NaiveTime,
@@ -233,21 +242,25 @@ impl SwapConfig {
         Ok(config)
     }
 
+    /// Name of the rollover timezone.
     #[getter]
     fn timezone(&self) -> &str {
         self.timezone.name()
     }
 
+    /// Rollover time as "HH:MM".
     #[getter]
     fn rollover_time(&self) -> String {
         self.time.format("%H:%M").to_string()
     }
 
+    /// Days charged on each weekday, starting on Monday.
     #[getter]
     fn weekday_multipliers(&self) -> [f64; 7] {
         self.weekdays
     }
 
+    /// Days charged on specific dates.
     #[getter]
     fn date_multipliers(&self) -> BTreeMap<String, f64> {
         self.dates
