@@ -16,6 +16,7 @@
     "ROADMAP.md"
   ],
   "rules": [
+    "In the examples, df is a pandas DataFrame of price bars, oldest first, with a DatetimeIndex.",
     "backtestingfx and backtestingfx.compat both export Backtest and Strategy. Import both classes from the same module.",
     "In backtestingfx, size orders in lots with buy(lot_size=0.1, stop_loss=..., take_profit=...).",
     "In backtestingfx.compat, size orders in units with buy(size=1000, sl=..., tp=...). A size below 1 is a fraction of buying power.",

@@ -6,17 +6,12 @@
 ## Setup
 
 ```python
-import numpy as np
 import pandas as pd
-from backtestingfx.compat import Backtest, Strategy
 
 URL = "https://raw.githubusercontent.com/KhizarImran/backtestingfx/main/data/EURUSD_1H.csv"
 df = pd.read_csv(URL)
 df.index = pd.to_datetime(df.pop("timestamp"), utc=True)
 df = df.rename(columns=str.capitalize)
-
-def sma(values, window):
-    return pd.Series(values).rolling(window).mean()
 ```
 
 ## Functions for `next()`
@@ -50,12 +45,16 @@ positive `exit_portion` closes that fraction of long trades, and a negative one 
 short trades.
 
 ```python
+import numpy as np
+import pandas as pd
+from backtestingfx.compat import Backtest
 from backtestingfx.lib import SignalStrategy
 
 class SmaSignals(SignalStrategy):
     def init(self):
         super().init()
-        above = sma(self.data.Close, 10) > sma(self.data.Close, 50)
+        close = pd.Series(self.data.Close)
+        above = close.rolling(10).mean() > close.rolling(50).mean()
         change = above.astype(int).diff().fillna(0)
         self.set_signal(entry_size=np.where(change > 0, 1000, 0),
                         exit_portion=np.where(change < 0, 1, 0))
@@ -74,6 +73,7 @@ print(stats["# Trades"])
 the trade's favor. The distance is a multiple of the average true range (ATR).
 
 ```python
+from backtestingfx.compat import Backtest
 from backtestingfx.lib import TrailingStrategy
 
 class TrailingEntry(TrailingStrategy):
@@ -125,6 +125,7 @@ Order sizes in `backtestingfx.compat` are whole units. For assets such as BTC, u
 scales the sample to a price near 59,000:
 
 ```python
+from backtestingfx.compat import Strategy
 from backtestingfx.lib import FractionalBacktest
 
 class BuyOnce(Strategy):
@@ -151,6 +152,7 @@ table shows real sizes and prices.
 rate. `risk_free_rate=0.02` is 2% a year.
 
 ```python
+from backtestingfx.compat import Backtest
 from backtestingfx.lib import compute_stats
 
 stats = Backtest(df, TrailingEntry, finalize_trades=True).run()
