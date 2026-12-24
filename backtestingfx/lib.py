@@ -1,7 +1,11 @@
-"""Strategy helpers for the backtesting.py-compatible API."""
+"""Helpers for ``backtestingfx.compat`` strategies, matching ``backtesting.lib``."""
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
 import math
 from numbers import Number
+from typing import Any
 import warnings
 
 import numpy as np
@@ -13,24 +17,32 @@ __all__ = ("barssince", "cross", "crossover", "quantile", "compute_stats",
            "SignalStrategy", "TrailingStrategy", "FractionalBacktest", "MultiBacktest")
 
 
-def barssince(condition, default=np.inf):
-    """Count bars since the last true value."""
+def barssince(condition: Sequence[bool], default: float = np.inf) -> float:
+    """Count the bars since ``condition`` was last true, or return ``default`` if it never was."""
     return next((offset for offset, value in enumerate(reversed(np.asarray(condition))) if value),
                 default)
 
 
-def crossover(first, second):
-    """Return whether the first series just crossed strictly above the second."""
+def crossover(first: Any, second: Any) -> bool:
+    """Return whether ``first`` just crossed above ``second`` on the last bar.
+
+    Either argument may be a number: ``crossover(self.rsi, 30)``.
+    """
     first = (first, first) if isinstance(first, Number) else np.asarray(first)
     second = (second, second) if isinstance(second, Number) else np.asarray(second)
     return len(first) >= 2 and len(second) >= 2 and first[-2] < second[-2] and first[-1] > second[-1]
 
 
-def cross(first, second):
+def cross(first: Any, second: Any) -> bool:
+    """Return whether the two series just crossed in either direction."""
     return crossover(first, second) or crossover(second, first)
 
 
-def quantile(series, quantile=None):
+def quantile(series: Sequence[float], quantile: float | None = None) -> float:
+    """Return the value of ``series`` at ``quantile``, a number from 0 to 1.
+
+    Without ``quantile``, return the fraction of earlier values that are below the last one.
+    """
     values = np.asarray(series)
     if quantile is None:
         return np.mean(values[:-1] < values[-1]) if len(values) > 1 else np.nan
@@ -39,8 +51,16 @@ def quantile(series, quantile=None):
     return np.nanquantile(values, quantile)
 
 
-def compute_stats(*, stats, data, trades=None, risk_free_rate=0.0):
-    """Recompute metrics, optionally from a subset of the closed trades."""
+def compute_stats(*, stats: pd.Series, data: pd.DataFrame, trades: pd.DataFrame | None = None,
+                  risk_free_rate: float = 0.0) -> pd.Series:
+    """Recalculate the results of ``Backtest.run()``, optionally for some of its trades.
+
+        longs = stats["_trades"][stats["_trades"]["Size"] > 0]
+        long_stats = compute_stats(stats=stats, data=df, trades=longs, risk_free_rate=.02)
+
+    ``data`` must be the same data the backtest used. ``risk_free_rate`` is an annual
+    fraction, so 0.02 is 2%.
+    """
     if not -1 < risk_free_rate < 1:
         raise ValueError("risk_free_rate must lie between -1 and 1")
     equity = stats["_equity_curve"]["Equity"].to_numpy()
@@ -58,12 +78,28 @@ def compute_stats(*, stats, data, trades=None, risk_free_rate=0.0):
 
 
 class SignalStrategy(Strategy):
-    """Submit orders from signed size and exit-portion arrays."""
+    """Strategy that trades from arrays instead of logic in ``next()``.
+
+        class Signals(SignalStrategy):
+            def init(self):
+                super().init()
+                self.set_signal(entry_size=signal * .95)
+
+    Call ``super().init()``, and ``super().next()`` if you override ``next()``.
+    """
 
     _entry_signal = (0,)
     _exit_signal = (0,)
 
-    def set_signal(self, entry_size, exit_portion=None, *, plot=True):
+    def set_signal(self, entry_size: Sequence[float], exit_portion: Sequence[float] | None = None,
+                   *, plot: bool = True) -> None:
+        """Set the orders to place on each bar. Call it in ``init()``.
+
+        ``entry_size`` buys when positive and sells when negative, with the same meaning
+        as ``size`` in ``buy()``. ``exit_portion`` closes that fraction of long trades when
+        positive and of short trades when negative. Zero does nothing. Both need one value
+        per bar.
+        """
         def visible_signal(signal):
             values = np.asarray(signal, dtype=float)
             return np.where(values == 0, np.nan, values)
@@ -74,7 +110,8 @@ class SignalStrategy(Strategy):
             self._exit_signal = self.I(visible_signal, exit_portion, name="exit portion",
                                        plot=plot, overlay=False, scatter=True)
 
-    def next(self):
+    def next(self) -> None:
+        """Place this bar's orders. Call ``super().next()`` if you override it."""
         super().next()
         portion = self._exit_signal[-1]
         if portion > 0 or portion < 0:
@@ -89,29 +126,42 @@ class SignalStrategy(Strategy):
 
 
 class TrailingStrategy(Strategy):
-    """Trail each open trade's stop by a multiple of average true range."""
+    """Strategy whose open trades get a stop loss that follows the price.
+
+    The stop trails by a multiple of the average true range (ATR), 6 by default, and only
+    moves in the trade's favor. Call ``super().init()`` and ``super().next()`` in your own
+    methods.
+    """
 
     _atr_multiple = 6.0
 
-    def init(self):
+    def init(self) -> None:
+        """Prepare the ATR. Call ``super().init()`` if you override it."""
         super().init()
         self.set_atr_periods()
 
-    def set_atr_periods(self, periods=100):
+    def set_atr_periods(self, periods: int = 100) -> None:
+        """Set how many bars the average true range covers."""
         high, low, close = map(np.asarray, (self.data.High, self.data.Low, self.data.Close))
         previous_close = np.r_[np.nan, close[:-1]]
         true_range = np.maximum.reduce((high - low, abs(high - previous_close), abs(low - previous_close)))
         self._atr = pd.Series(true_range).rolling(periods).mean().bfill().to_numpy()
 
-    def set_trailing_sl(self, n_atr=6):
+    def set_trailing_sl(self, n_atr: float = 6) -> None:
+        """Set the stop distance as a multiple of the average true range."""
         self._atr_multiple = n_atr
 
-    def set_trailing_pct(self, pct=.05):
+    def set_trailing_pct(self, pct: float = .05) -> None:
+        """Set the stop distance as a fraction of price: 0.05 is 5%.
+
+        This is converted to an average multiple of ATR, so the distance is approximate.
+        """
         if not 0 < pct < 1:
             raise ValueError("pct must be a rate between zero and one")
         self.set_trailing_sl(np.mean(np.asarray(self.data.Close) * pct / self._atr))
 
-    def next(self):
+    def next(self) -> None:
+        """Move the stops. Call ``super().next()`` if you override it."""
         super().next()
         distance = self._atr[len(self.data) - 1] * self._atr_multiple
         if not math.isfinite(distance):
@@ -125,9 +175,15 @@ class TrailingStrategy(Strategy):
 
 
 class FractionalBacktest(Backtest):
-    """Trade integer multiples of a fractional asset unit."""
+    """``Backtest`` for assets traded in fractions, such as 0.01 BTC.
 
-    def __init__(self, data, strategy, *, fractional_unit=1e-8, **kwargs):
+    Order sizes count multiples of ``fractional_unit``: with ``fractional_unit=.01``,
+    ``buy(size=5)`` buys 0.05. Sizes and prices in the trade table are converted back.
+    Inside the strategy, ``self.data`` prices are multiplied by ``fractional_unit``.
+    """
+
+    def __init__(self, data: pd.DataFrame, strategy: type[Strategy], *,
+                 fractional_unit: float = 1e-8, **kwargs: Any):
         if "satoshi" in kwargs:
             warnings.warn("Use fractional_unit instead of satoshi.", DeprecationWarning, stacklevel=2)
             fractional_unit = 1 / kwargs.pop("satoshi")
@@ -141,7 +197,8 @@ class FractionalBacktest(Backtest):
             scaled["Volume"] = data["Volume"] / fractional_unit
         super().__init__(scaled, strategy, **kwargs)
 
-    def run(self, **kwargs):
+    def run(self, **kwargs: Any) -> pd.Series:
+        """Run the strategy once. See ``Backtest.run()``."""
         result = super().run(**kwargs)
         trades = result["_trades"]
         trades["Size"] = trades["Size"] * self._fractional_unit
@@ -153,17 +210,25 @@ class FractionalBacktest(Backtest):
 
 
 class MultiBacktest:
-    """Run independent backtests and align their metrics or heatmaps by dataset."""
+    """Run one strategy over several datasets.
 
-    def __init__(self, df_list, strategy_cls, **kwargs):
+        results = MultiBacktest([eurusd, gbpusd], SmaCross, cash=10_000).run(fast=5)
+
+    Keyword arguments are passed to each ``Backtest``. Results have one column per dataset,
+    numbered from 0.
+    """
+
+    def __init__(self, df_list: Iterable[pd.DataFrame], strategy_cls: type[Strategy], **kwargs: Any):
         self._backtests = [Backtest(data, strategy_cls, **kwargs) for data in df_list]
 
-    def run(self, **kwargs):
+    def run(self, **kwargs: Any) -> pd.DataFrame:
+        """Run every dataset with these strategy parameters and return their results."""
         return pd.DataFrame(dict(enumerate(_parallel_map(
             lambda backtest: _public_metrics(backtest.run(**kwargs)), self._backtests,
         ))))
 
-    def optimize(self, **kwargs):
+    def optimize(self, **kwargs: Any) -> pd.DataFrame:
+        """Optimize every dataset and return their scores by parameters. See ``Backtest.optimize()``."""
         return pd.DataFrame({
             number: backtest.optimize(return_heatmap=True, **kwargs)[1]
             for number, backtest in enumerate(self._backtests)

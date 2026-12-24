@@ -64,6 +64,7 @@ impl From<SimulationError> for PyErr {
 }
 
 #[cfg_attr(feature = "python", pyclass)]
+/// Low-level simulation loop. Use ``Backtest`` instead.
 pub struct Engine {
     pub data: Vec<Bar>,
     pub broker: Broker,
@@ -438,6 +439,7 @@ impl Engine {
         Ok(())
     }
 
+    /// Run an object with ``init(bars)`` and ``next(bar, broker)`` methods.
     #[pyo3(name = "run")]
     pub fn run_py(&mut self, py: Python<'_>, strategy: Py<PyAny>) -> PyResult<Stats> {
         let plan = self.swap_plan()?;
@@ -499,6 +501,7 @@ impl Engine {
     }
 
     // ponytail: benchmark hook, runs the SMA strategy entirely in Rust via the native run() path.
+    /// Run a built-in moving average crossover. Used by the benchmarks.
     pub fn run_native_sma(&mut self, fast: usize, slow: usize, lot_size: f64) -> PyResult<Stats> {
         validation::positive("lot_size", lot_size)?;
         if fast == 0 || slow == 0 || fast > slow {

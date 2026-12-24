@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- Descriptions and type hints for the whole public Python API, shown by `help()`,
+  editors, and type checkers. `Position` can be imported from `backtestingfx`.
+
+### Fixed
+- The README's backtesting.py example loads its dates as dates, so annualized
+  results are no longer missing.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

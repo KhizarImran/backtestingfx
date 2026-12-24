@@ -1,5 +1,16 @@
-"""Opt-in backtesting.py 0.6.6 API backed by the Rust market execution loop."""
+"""Run backtesting.py 0.6.6 strategies on the Rust engine.
 
+Change ``from backtesting import Backtest, Strategy`` to
+``from backtestingfx.compat import Backtest, Strategy`` and keep the strategy as it is.
+Helpers such as ``crossover`` are in ``backtestingfx.lib``.
+
+Here ``size`` is in units, or a fraction of buying power below 1, and orders fill on the
+next bar. The top-level ``backtestingfx`` API uses lots and fills immediately by default.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
 import itertools
 import math
 import multiprocessing
@@ -9,6 +20,7 @@ import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
 from numbers import Number
+from typing import Any
 from weakref import WeakValueDictionary
 
 import numpy as np
@@ -242,29 +254,44 @@ def _summarize(marks, index, close, trades, strategy, *, risk_free_rate=0.0, sho
 
 @dataclass(frozen=True, eq=False)
 class Order:
-    """A submitted entry, explicit close, or contingent exit order."""
+    """An order waiting to fill, listed in ``Strategy.orders``.
+
+    ``buy()`` and ``sell()`` return entry orders. Stops, targets and queued closes
+    also appear here, with ``parent_trade`` set to the trade they would close.
+
+    Attributes:
+        size: Units, or a fraction of buying power below 1. Negative for sells.
+        limit: Limit price, or None.
+        sl: Stop-loss price for the trade this order opens, or None.
+        tp: Take-profit price for the trade this order opens, or None.
+        tag: The value passed as ``tag`` when the order was placed.
+        parent_trade: The trade this order closes, or None for an entry.
+    """
 
     size: float
-    limit: float = None
-    sl: float = None
-    tp: float = None
-    tag: object = None
+    limit: float | None = None
+    sl: float | None = None
+    tp: float | None = None
+    tag: Any = None
     _stop: float = field(default=None, repr=False)
     _broker: object = field(default=None, repr=False)
     _id: int = field(default=None, repr=False)
-    parent_trade: object = field(default=None, repr=False)
+    parent_trade: Trade | None = field(default=None, repr=False)
     _contingent: bool = field(default=False, repr=False)
 
     @property
-    def is_long(self):
+    def is_long(self) -> bool:
+        """Whether this is a buy order."""
         return self.size > 0
 
     @property
-    def is_short(self):
+    def is_short(self) -> bool:
+        """Whether this is a sell order."""
         return self.size < 0
 
     @property
-    def is_contingent(self):
+    def is_contingent(self) -> bool:
+        """Whether this is the stop loss or take profit of an open trade."""
         if self._contingent:
             if self._broker._reference_order_is_live(self._id) or self.parent_trade.exit_bar is not None:
                 return True
@@ -272,19 +299,25 @@ class Order:
         return False
 
     @property
-    def stop(self):
+    def stop(self) -> float | None:
+        """Stop price, or None if there is none or it has already been hit."""
         if self._broker is None or self.parent_trade is not None:
             return self._stop
         return self._broker._reference_order_stop(self._id)
 
-    def cancel(self):
+    def cancel(self) -> None:
+        """Cancel the order. Raises ``ValueError`` if it is no longer pending."""
         if self._broker is None or not self._broker._cancel_reference_order(self._id):
             raise ValueError("order is no longer pending")
         object.__setattr__(self, "_contingent", False)
 
 
 class Trade:
-    """An active or settled Rust trade."""
+    """An open or closed trade, from ``Strategy.trades`` or ``Strategy.closed_trades``.
+
+    Assign to ``sl`` or ``tp`` to move the stop loss or take profit, or assign None
+    to remove it.
+    """
 
     def __init__(self, strategy, record, *, closed=False):
         self._strategy = strategy
@@ -302,48 +335,59 @@ class Trade:
         return broker._closed_trade_by_id(self._id) or self._record
 
     @property
-    def size(self):
+    def size(self) -> int:
+        """Units still held, or units closed for a closed trade. Negative when short."""
         return int(self._current().lot_size) * (1 if self.is_long else -1)
 
     @property
-    def is_long(self):
+    def is_long(self) -> bool:
+        """Whether the trade is long."""
         return self._record.is_long
 
     @property
-    def is_short(self):
+    def is_short(self) -> bool:
+        """Whether the trade is short."""
         return not self.is_long
 
     @property
-    def entry_price(self):
+    def entry_price(self) -> float:
+        """Price at which the trade opened, including spread."""
         return self._record.entry_price
 
     @property
-    def entry_bar(self):
+    def entry_bar(self) -> int:
+        """Zero-based number of the bar on which the trade opened."""
         return self._record.entry_bar
 
     @property
-    def entry_time(self):
+    def entry_time(self) -> Any:
+        """Index label of the bar on which the trade opened."""
         return self._record.entry_time
 
     @property
-    def exit_bar(self):
+    def exit_bar(self) -> int | None:
+        """Number of the bar on which the trade closed, or None while it is open."""
         return getattr(self._current(), "exit_timestamp", None) if not self._closed else self._record.exit_bar
 
     @property
-    def exit_time(self):
+    def exit_time(self) -> Any:
+        """Index label of the bar on which the trade closed, or None while it is open."""
         bar = self.exit_bar
         return self._strategy._snapshot.label(bar) if bar is not None else None
 
     @property
-    def exit_price(self):
+    def exit_price(self) -> float | None:
+        """Price at which the trade closed, or None while it is open."""
         return getattr(self._current(), "exit_price", None)
 
     @property
-    def tag(self):
+    def tag(self) -> Any:
+        """The ``tag`` of the order that opened this trade."""
         return self._strategy._order_tags.get(self._record.entry_order_id)
 
     @property
-    def pl(self):
+    def pl(self) -> float:
+        """Profit or loss in cash. Commission is included once the trade is closed."""
         record = self._current()
         pnl = getattr(record, "pnl", None)
         if pnl is not None:
@@ -352,7 +396,11 @@ class Trade:
         return direction * record.lot_size * (self._strategy.data.Close[-1] - self.entry_price)
 
     @property
-    def pl_pct(self):
+    def pl_pct(self) -> float:
+        """Profit or loss as a fraction of the entry price: 0.05 means 5%.
+
+        ``Position.pl_pct`` is a percentage instead, as in backtesting.py.
+        """
         record = self._current()
         price = getattr(record, "exit_price", None)
         if price is None:
@@ -361,24 +409,27 @@ class Trade:
         return gross - getattr(record, "commission", 0.0) / (record.lot_size * self.entry_price)
 
     @property
-    def value(self):
+    def value(self) -> float:
+        """Absolute size times the current price, or the exit price once closed."""
         price = self.exit_price
         return abs(self.size) * (self._strategy.data.Close[-1] if price is None else price)
 
     @property
-    def sl(self):
+    def sl(self) -> float | None:
+        """Stop-loss price, or None. Assign to move or remove it."""
         return self._current().stop_loss
 
     @sl.setter
-    def sl(self, level):
+    def sl(self, level: float | None) -> None:
         self._set_exit(True, level)
 
     @property
-    def tp(self):
+    def tp(self) -> float | None:
+        """Take-profit price, or None. Assign to move or remove it."""
         return self._current().take_profit
 
     @tp.setter
-    def tp(self, level):
+    def tp(self, level: float | None) -> None:
         self._set_exit(False, level)
 
     def _set_exit(self, stop, level):
@@ -387,7 +438,8 @@ class Trade:
             if self._strategy._orders:
                 self._strategy._refresh_orders()
 
-    def close(self, portion=1.):
+    def close(self, portion: float = 1.) -> None:
+        """Queue an order to close this fraction of the trade, rounded to at least one unit."""
         if not 0 < portion <= 1:
             raise ValueError("portion must be between zero (exclusive) and one")
         if not self._closed:
@@ -395,7 +447,10 @@ class Trade:
 
 
 class Position:
-    """Aggregate exposure for the current strategy."""
+    """All open trades combined, from ``Strategy.position``.
+
+    It is truthy when the net size is not zero: ``if not self.position: self.buy()``.
+    """
 
     def __init__(self, strategy):
         self._strategy = strategy
@@ -404,33 +459,64 @@ class Position:
         return self.size != 0
 
     @property
-    def size(self):
+    def size(self) -> int:
+        """Net units held. Negative when short."""
         return int(self._strategy._broker._position_size)
 
     @property
-    def is_long(self):
+    def is_long(self) -> bool:
+        """Whether the net size is positive."""
         return self.size > 0
 
     @property
-    def is_short(self):
+    def is_short(self) -> bool:
+        """Whether the net size is negative."""
         return self.size < 0
 
     @property
-    def pl(self):
+    def pl(self) -> float:
+        """Open profit or loss in cash at the current close, before exit commission."""
         return self._strategy._broker._position_pl(self._strategy._bar.close)
 
     @property
-    def pl_pct(self):
+    def pl_pct(self) -> float:
+        """Open profit or loss as a percentage of the amount invested: 5.0 means 5%."""
         invested = self._strategy._broker._position_invested
         return self.pl / invested * 100 if invested else 0.0
 
-    def close(self, portion=1.):
+    def close(self, portion: float = 1.) -> None:
+        """Queue orders to close this fraction of every open trade."""
         for trade in self._strategy.trades:
             trade.close(portion)
 
 
 class Strategy(_FxStrategy):
-    """Subclass and implement init() and next(). Run arguments override class attributes."""
+    """Base class for backtesting.py-style strategies.
+
+    Subclass it and implement ``init()`` and ``next()``. Declare parameters as class
+    attributes so ``run()`` and ``optimize()`` can override them.
+
+        class SmaCross(Strategy):
+            fast = 10
+            slow = 50
+
+            def init(self):
+                self.fast_sma = self.I(sma, self.data.Close, self.fast)
+                self.slow_sma = self.I(sma, self.data.Close, self.slow)
+
+            def next(self):
+                if crossover(self.fast_sma, self.slow_sma):
+                    self.buy(size=1000)
+                elif crossover(self.slow_sma, self.fast_sma):
+                    self.position.close()
+
+    ``self.data.Close`` and the other columns are arrays. In ``init()`` they hold
+    every bar; in ``next()`` they end at the current bar, so ``[-1]`` is the latest
+    value. ``next()`` starts once every indicator has a value, and never on the first
+    bar. Orders fill on the next bar.
+
+    Orders are sized in units here. ``backtestingfx.Strategy`` uses lots instead.
+    """
 
     def __init__(self, broker, data, params):
         super().__init__()
@@ -450,11 +536,13 @@ class Strategy(_FxStrategy):
             setattr(self, name, value)
 
     @property
-    def position(self):
+    def position(self) -> Position:
+        """The combined open position."""
         return self._position
 
     @property
-    def trades(self):
+    def trades(self) -> tuple[Trade, ...]:
+        """Open trades, oldest first."""
         return tuple(self._trade_handle(record) for record in self.positions)
 
     def _trade_handle(self, record):
@@ -465,12 +553,14 @@ class Strategy(_FxStrategy):
         return trade
 
     @property
-    def closed_trades(self):
+    def closed_trades(self) -> tuple[Trade, ...]:
+        """Closed trades, in the order they closed."""
         return tuple(Trade(self, self._snapshot.record(trade), closed=True)
                      for trade in self._broker._closed_trades())
 
     @property
-    def orders(self):
+    def orders(self) -> tuple[Order, ...]:
+        """Orders waiting to fill, including the stops and targets of open trades."""
         self._refresh_orders(expose=True)
         return tuple(self._orders.values())
 
@@ -497,9 +587,20 @@ class Strategy(_FxStrategy):
                 object.__setattr__(order, "_contingent", False)
         self._orders = live
 
-    def I(self, func, *args, name=None, plot=True, overlay=None, color=None,
-          scatter=False, **kwargs):
-        """Register a numeric indicator computed over the full input in init()."""
+    def I(self, func: Callable[..., Any], *args: Any, name: str | Sequence[str] | None = None,
+          plot: bool = True, overlay: bool | None = None, color: Any = None,
+          scatter: bool = False, **kwargs: Any) -> np.ndarray:
+        """Declare an indicator. Call it in ``init()`` and assign the result to ``self``.
+
+        ``func(*args, **kwargs)`` must return one value per bar, or one row per series
+        for several lines. In ``next()`` the assigned attribute ends at the current bar.
+
+        Leading NaN values delay the first ``next()`` until every indicator is ready,
+        except for indicators with ``scatter=True``.
+
+        ``name`` labels the indicator's columns in the trade table. ``plot`` and
+        ``color`` are accepted for backtesting.py compatibility and have no effect.
+        """
         if self._visible_indicators is not None:
             raise RuntimeError("register indicators in Strategy.init()")
         values = func(*args, **kwargs)
@@ -534,10 +635,35 @@ class Strategy(_FxStrategy):
         self._indicators.append(indicator)
         return indicator
 
-    def buy(self, *, size=_FULL_EQUITY, limit=None, stop=None, sl=None, tp=None, tag=None):
+    def buy(self, *, size: float = _FULL_EQUITY, limit: float | None = None, stop: float | None = None,
+            sl: float | None = None, tp: float | None = None, tag: Any = None) -> Order:
+        """Place a buy order and return it. It fills on the next bar at the earliest.
+
+        Args:
+            size: 1 or more is a whole number of units. Below 1 is a fraction of
+                buying power, so 0.5 uses half of it. The default uses nearly all.
+            limit: Buy at this price or lower.
+            stop: Wait until the price rises to this level, then buy. With ``limit``
+                this becomes a stop-limit order.
+            sl: Stop-loss price for the new trade. Must be below the entry price.
+            tp: Take-profit price for the new trade. Must be above the entry price.
+            tag: Any value, copied to the trade and to the ``Tag`` column.
+
+        Without ``limit`` or ``stop`` this is a market order. It closes opposite
+        trades first, unless ``hedging=True``. An order that cannot be afforded when
+        it would fill is dropped, with a warning after the run.
+        """
         return self._submit_order(1, size, limit, stop, sl, tp, tag)
 
-    def sell(self, *, size=_FULL_EQUITY, limit=None, stop=None, sl=None, tp=None, tag=None):
+    def sell(self, *, size: float = _FULL_EQUITY, limit: float | None = None, stop: float | None = None,
+             sl: float | None = None, tp: float | None = None, tag: Any = None) -> Order:
+        """Place a sell order and return it. It fills on the next bar at the earliest.
+
+        This opens a short trade if there is no long trade to close; use
+        ``self.position.close()`` when you only want to exit. ``limit`` is a minimum
+        price, ``stop`` triggers when the price falls to it, ``sl`` must be above the
+        entry price and ``tp`` below it. See ``buy()`` for the rest.
+        """
         return self._submit_order(-1, size, limit, stop, sl, tp, tag)
 
     def _submit_order(self, side, size, limit, stop, sl, tp, tag):
@@ -553,7 +679,8 @@ class Strategy(_FxStrategy):
         self._orders[order_id] = order
         return order
 
-    def execution_warmup(self):
+    def execution_warmup(self) -> int:
+        """Bars to skip until every indicator has a value. Called by the engine."""
         self._visible_indicators = {
             name: value for name, value in vars(self).items() if isinstance(value, _Indicator)
         }
@@ -598,11 +725,42 @@ class _GridParameters(dict):
 
 
 class Backtest:
-    """Run a strategy class using the documented backtesting.py compatibility subset."""
+    """Run a backtesting.py-style strategy on the Rust engine.
 
-    def __init__(self, data, strategy, *, cash=10_000, spread=0., commission=0.,
-                 margin=1., trade_on_close=False, hedging=False,
-                 exclusive_orders=False, finalize_trades=False):
+        bt = Backtest(df, SmaCross, cash=10_000, commission=.0002)
+        stats = bt.run()
+        print(stats["Return [%]"], stats["_trades"])
+
+    Args:
+        data: DataFrame with Open, High, Low and Close columns, spelled exactly
+            like that, and optionally Volume and columns of your own. Prices
+            must not be missing. A DatetimeIndex is recommended.
+        strategy: A ``backtestingfx.compat.Strategy`` subclass. Subclasses of
+            ``backtesting.Strategy`` do not work.
+        cash: Starting cash.
+        spread: Spread as a fraction of price, paid on entry: 0.0002 is 0.02%.
+        commission: Fraction of trade value charged on entry and on exit, a
+            ``(fixed, fraction)`` pair, or a function ``f(size, price)``
+            returning the fee. ``size`` is negative for short trades.
+        margin: Fraction of a trade's value required as cash; 0.02 allows 50:1
+            leverage.
+        trade_on_close: Fill market orders at the close of the bar that placed
+            them instead of at the next open.
+        hedging: Allow long and short trades at once. When False, an opposite
+            order closes existing trades first, oldest first.
+        exclusive_orders: Each new order closes open trades and cancels other
+            pending entries.
+        finalize_trades: Close open trades on the last bar. When False they are
+            left out of the trade table and a warning is given.
+
+    ``plot()`` is not available yet.
+    """
+
+    def __init__(self, data: pd.DataFrame, strategy: type[Strategy], *, cash: float = 10_000,
+                 spread: float = 0.,
+                 commission: float | tuple[float, float] | Callable[[float, float], float] = 0.,
+                 margin: float = 1., trade_on_close: bool = False, hedging: bool = False,
+                 exclusive_orders: bool = False, finalize_trades: bool = False):
         if not isinstance(strategy, type) or not issubclass(strategy, Strategy):
             raise TypeError("strategy must be a backtestingfx.compat.Strategy subclass")
         if not isinstance(spread, Number) or not abs(spread) < 1:
@@ -631,7 +789,17 @@ class Backtest:
                                           hedging, exclusive_orders, callback)
         self._strategy = strategy
 
-    def run(self, **kwargs):
+    def run(self, **kwargs: Any) -> pd.Series:
+        """Run the strategy once and return a Series of results.
+
+        Keyword arguments override strategy parameters: ``bt.run(fast=5, slow=20)``.
+        Each must already be a class attribute of the strategy.
+
+        Results use backtesting.py's names, such as ``"Return [%]"``,
+        ``"Equity Final [$]"``, ``"Sharpe Ratio"``, ``"Max. Drawdown [%]"``,
+        ``"# Trades"`` and ``"Win Rate [%]"``. ``"_trades"`` and ``"_equity_curve"``
+        are DataFrames, and ``"_strategy"`` is the strategy instance.
+        """
         strategy = self._strategy(None, None, kwargs)
         stats = self._engine._run_strategy(lambda: strategy, _CompatAdapter)
         for rejection in stats.order_rejections:
@@ -650,9 +818,41 @@ class Backtest:
             strategy._refresh_orders()
         return _results(stats, strategy)
 
-    def optimize(self, *, maximize="SQN", method="grid", max_tries=None,
-                 constraint=None, return_heatmap=False, return_optimization=False,
-                 random_state=None, **kwargs):
+    def optimize(self, *, maximize: str | Callable[[pd.Series], float] = "SQN",
+                 method: str = "grid", max_tries: float | None = None,
+                 constraint: Callable[[Any], bool] | None = None, return_heatmap: bool = False,
+                 return_optimization: bool = False, random_state: Any = None,
+                 **kwargs: Any) -> Any:
+        """Search strategy parameters and return the results of the best run.
+
+            stats = bt.optimize(fast=range(5, 30, 5), slow=range(40, 100, 10),
+                                maximize="Return [%]", constraint=lambda p: p.fast < p.slow)
+            print(stats["_strategy"].fast, stats["_strategy"].slow)
+
+        Args:
+            maximize: Name of a result to maximize, or a function that takes the
+                results and returns a number.
+            method: "grid" tries the combinations. "sambo" uses earlier results to
+                choose what to try next, between the lowest and highest value given
+                for each numeric parameter. It needs
+                ``pip install "backtestingfx[sambo]"`` and Python 3.10 or later.
+            max_tries: Limit on runs. Up to 1 is a fraction of the grid, above 1 a
+                number of runs. Grids sample randomly to meet it approximately.
+                "sambo" defaults to 200.
+            constraint: Function that takes the parameters, readable as ``p.fast``
+                or ``p["fast"]``, and returns whether to try them.
+            return_heatmap: Also return a Series of scores indexed by parameters.
+            return_optimization: Also return SAMBO's own result object.
+            random_state: Seed for repeatable sampling or SAMBO search.
+            **kwargs: Values to try for each strategy parameter.
+
+        Returns:
+            The Series from ``run()`` for the best parameters. With
+            ``return_heatmap`` or ``return_optimization``, a tuple of that Series
+            followed by the extra results in that order.
+
+        Grid runs use one process per CPU on Linux and run one at a time elsewhere.
+        """
         if method == "skopt":
             warnings.warn("method='skopt' is deprecated; use method='sambo'.",
                           DeprecationWarning, stacklevel=2)

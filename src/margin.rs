@@ -75,8 +75,15 @@ impl ReferenceBroker {
 python_fields! {
     #[pyclass(frozen, from_py_object)]
     #[derive(Debug, Clone)]
+    /// Leverage and stop-out settings for ``Backtest(margin=...)``.
+    ///
+    /// ``leverage`` of 30 requires 1/30 of a position's value as margin. The account is
+    /// liquidated, and stops trading, when equity falls to ``maintenance_ratio`` times the
+    /// used margin.
     pub struct MarginConfig {
+        /// Position value allowed per unit of margin. At least 1.
         leverage: f64 => pyo3(get),
+        /// Fraction of used margin at which the account is stopped out, between 0 and 1.
         maintenance_ratio: f64 => pyo3(get),
         pub(crate) reference: Option<ReferenceBroker>,
     }
@@ -157,13 +164,20 @@ impl RejectionReason {
 python_fields! {
     #[pyclass(frozen, from_py_object)]
     #[derive(Debug, Clone)]
+    /// A refused order.
     pub struct OrderRejection {
+        /// Timestamp of the bar on which it was refused.
         pub timestamp: i64 => pyo3(get),
+        /// True for a buy, False for a sell.
         pub is_long: bool => pyo3(get),
+        /// Lots requested.
         pub lot_size: f64 => pyo3(get),
+        /// Midpoint price at the time.
         pub price: f64 => pyo3(get),
         pub reason: RejectionReason,
+        /// Equity the account would have had, or None if not calculated.
         pub equity_after_entry: Option<f64> => pyo3(get),
+        /// Margin the account would have needed, or None if not calculated.
         pub required_margin: Option<f64> => pyo3(get),
     }
 }
@@ -171,6 +185,7 @@ python_fields! {
 #[cfg(feature = "python")]
 #[pymethods]
 impl OrderRejection {
+    /// "insufficient_margin", "account_liquidated" or "arithmetic_overflow".
     #[getter(reason)]
     fn py_reason(&self) -> &'static str {
         self.reason.as_str()
@@ -186,6 +201,7 @@ pub enum OrderOutcome {
 
 #[cfg_attr(feature = "python", pyclass(frozen, from_py_object))]
 #[derive(Debug, Clone)]
+/// What happened to an order from ``Strategy.buy()`` or ``Strategy.sell()``.
 pub struct OrderResult {
     pub outcome: OrderOutcome,
 }
@@ -193,16 +209,19 @@ pub struct OrderResult {
 #[cfg(feature = "python")]
 #[pymethods]
 impl OrderResult {
+    /// Whether the order filled immediately. False while ``pending``.
     #[getter]
     fn accepted(&self) -> bool {
         matches!(self.outcome, OrderOutcome::Filled(_))
     }
 
+    /// Whether the order is waiting for the next bar.
     #[getter]
     fn pending(&self) -> bool {
         matches!(self.outcome, OrderOutcome::Queued)
     }
 
+    /// The ``id`` of the new position, or None if it has not filled.
     #[getter]
     fn position_id(&self) -> Option<u64> {
         match &self.outcome {
@@ -211,6 +230,7 @@ impl OrderResult {
         }
     }
 
+    /// Why the order was refused, or None.
     #[getter]
     fn reason(&self) -> Option<&'static str> {
         match &self.outcome {
@@ -238,13 +258,20 @@ impl LiquidationReason {
 python_fields! {
     #[pyclass(frozen, from_py_object)]
     #[derive(Debug, Clone)]
+    /// Details of a margin stop-out.
     pub struct Liquidation {
+        /// Timestamp of the bar on which it happened.
         pub timestamp: i64 => pyo3(get),
+        /// Midpoint price at which positions were closed.
         pub price: f64 => pyo3(get),
         pub reason: LiquidationReason,
+        /// Equity that triggered it.
         pub equity_before: f64 => pyo3(get),
+        /// Margin in use at the time.
         pub used_margin: f64 => pyo3(get),
+        /// Number of positions closed.
         pub positions_closed: usize => pyo3(get),
+        /// Balance afterwards. Can be negative.
         pub cash_after: f64 => pyo3(get),
     }
 }
@@ -252,6 +279,7 @@ python_fields! {
 #[cfg(feature = "python")]
 #[pymethods]
 impl Liquidation {
+    /// "maintenance_margin" or "nonpositive_equity".
     #[getter(reason)]
     fn py_reason(&self) -> &'static str {
         self.reason.as_str()

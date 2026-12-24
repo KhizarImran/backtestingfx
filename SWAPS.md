@@ -131,7 +131,7 @@ Native Rust `Engine::new` and `Engine::run` remain unchanged and disabled.
 Enable swaps with the additive fallible method:
 
 ```rust
-use _backtestingfx::swap::SwapConfig;
+use backtestingfx::swap::SwapConfig;
 
 let swap = SwapConfig::new(-7.0, 2.0)?
 	.with_rollover("America/New_York", "17:00")?;
