@@ -78,7 +78,7 @@ A name that is not a class attribute raises an `AttributeError`.
   combination at a time.
 - **Warnings about canceled orders appear after the run**, not during it.
 
-[Full coverage table](../COMPATIBILITY.md#coverage-matrix).
+[Full coverage table](https://github.com/KhizarImran/backtestingfx/blob/main/COMPATIBILITY.md#coverage-matrix).
 
 ## If a trade is missing
 

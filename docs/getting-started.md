@@ -82,7 +82,7 @@ True 0.1 -32.4
 ```
 
 `equity_curve` has the starting balance followed by one value per bar.
-[All result fields](../README.md#stats).
+[All result fields](https://github.com/KhizarImran/backtestingfx#stats).
 
 With the `report` extra installed, write a report you can open in a browser:
 

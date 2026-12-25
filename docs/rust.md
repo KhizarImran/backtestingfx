@@ -65,7 +65,7 @@ It makes the same 25 trades as the Python version in
 
 ## More from Rust
 
-- [Leverage and stop-outs](../MARGINS.md#native-rust-and-direct-engines)
-- [Overnight swaps](../SWAPS.md#native-execution-and-optimization)
-- [Loading CSV files](../MARKET_DATA.md#native-rust-and-csv-input)
+- [Leverage and stop-outs](https://github.com/KhizarImran/backtestingfx/blob/main/MARGINS.md#native-rust-and-direct-engines)
+- [Overnight swaps](https://github.com/KhizarImran/backtestingfx/blob/main/SWAPS.md#native-execution-and-optimization)
+- [Loading CSV files](https://github.com/KhizarImran/backtestingfx/blob/main/MARKET_DATA.md#native-rust-and-csv-input)
 - `backtestingfx::optimise::run_signal_grid` runs signal grids on several threads.
