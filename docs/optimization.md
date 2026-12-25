@@ -47,7 +47,7 @@ print(len(results), params, round(stats.total_return_pct, 2))
 315 {'fast': 19, 'slow': 50} -0.52
 ```
 
-- `maximize` is the name of any numeric [`Stats` field](../README.md#stats).
+- `maximize` is the name of any numeric [`Stats` field](https://github.com/KhizarImran/backtestingfx#stats).
 - `results` is a list of `(params, stats)` pairs, best first.
 - A signal containing NaN raises a `ValueError`. Use `0.0` while indicators warm up, as
   `np.where` does here.

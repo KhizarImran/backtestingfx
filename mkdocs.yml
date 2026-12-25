@@ -1,0 +1,21 @@
+site_name: backtestingfx
+site_description: An open-source backtesting engine for Python and Rust.
+site_url: https://khizarimran.github.io/backtestingfx/
+repo_url: https://github.com/KhizarImran/backtestingfx
+edit_uri: edit/main/docs/
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Choosing an API: choosing-an-api.md
+  - Moving from backtesting.py: from-backtesting-py.md
+  - Orders, stops and targets: orders.md
+  - Optimization: optimization.md
+  - Strategy helpers: helpers.md
+  - Using the Rust crate: rust.md
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn

@@ -178,4 +178,4 @@ print(stats.num_trades)
 
 If a bar reaches both the stop and the target, the stop fills first, unless the bar opened
 at or beyond the target.
-[Full stop and target rules](../README.md#intrabar-stop-loss-and-take-profit-policy).
+[Full stop and target rules](https://github.com/KhizarImran/backtestingfx#intrabar-stop-loss-and-take-profit-policy).
